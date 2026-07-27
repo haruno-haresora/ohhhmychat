@@ -1,0 +1,811 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { pipeline } from "node:stream/promises";
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
+import cookie from "@fastify/cookie";
+import cors from "@fastify/cors";
+import multipart from "@fastify/multipart";
+import fastifyStatic from "@fastify/static";
+import websocket from "@fastify/websocket";
+import bcrypt from "bcryptjs";
+import type WebSocket from "ws";
+import { z } from "zod";
+import { type ServerConfig, loadConfig } from "./config.js";
+import { WorkspaceManager } from "./db.js";
+import { AppError, errorHandler } from "./errors.js";
+import type { AuthContext, PublicUser, Role, SessionUser } from "./types.js";
+
+const usernameSchema = z.string().trim().min(3).max(32).regex(/^[\p{L}\p{N}_.-]+$/u);
+const passwordSchema = z.string().min(8).max(128);
+const uuidSchema = z.string().uuid();
+const roleSchema = z.enum(["root", "admin", "user"]);
+const messageObject = z.object({
+  kind: z.enum(["text", "markdown", "image", "audio", "file"]).default("text"),
+  content: z.string().max(100_000).default(""),
+  attachmentHash: z.string().regex(/^[a-f0-9]{64}$/).optional()
+});
+const messageSchema = messageObject.refine(
+  (value) => value.content.length > 0 || value.attachmentHash,
+  "消息内容不能为空"
+);
+
+type DbRow = Record<string, unknown>;
+type SocketClient = { socket: WebSocket; userUuid: string };
+
+function hash(value: string | Buffer) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function now() {
+  return new Date().toISOString();
+}
+
+function publicUser(row: DbRow): PublicUser {
+  return {
+    uuid: String(row.uuid),
+    username: String(row.username),
+    displayName: String(row.display_name),
+    bio: String(row.bio ?? ""),
+    role: String(row.role) as Role,
+    createdAt: String(row.created_at)
+  };
+}
+
+function sessionUser(row: DbRow): SessionUser {
+  return { ...publicUser(row), sessionExpiresAt: String(row.expires_at) };
+}
+
+function fingerprint(request: FastifyRequest) {
+  const supplied = request.headers["x-device-fingerprint"];
+  const value = Array.isArray(supplied) ? supplied[0] : supplied;
+  return hash(value || request.headers["user-agent"] || "unknown-device");
+}
+
+function fileSize(directory: string): number {
+  if (!fs.existsSync(directory)) return 0;
+  return fs.readdirSync(directory, { withFileTypes: true }).reduce((total, entry) => {
+    const filename = path.join(directory, entry.name);
+    return total + (entry.isDirectory() ? fileSize(filename) : fs.statSync(filename).size);
+  }, 0);
+}
+
+function isUniqueConstraint(error: unknown) {
+  return error instanceof Error && error.message.includes("UNIQUE constraint failed");
+}
+
+export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<FastifyInstance> {
+  const config = { ...loadConfig(), ...overrides };
+  const manager = new WorkspaceManager(config.dataDir);
+  const clients = new Set<SocketClient>();
+  const app = Fastify({ logger: process.env.NODE_ENV !== "test" });
+
+  await app.register(cookie);
+  if (config.corsOrigins !== false) {
+    await app.register(cors, {
+      origin: config.corsOrigins,
+      credentials: true,
+      methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"]
+    });
+  }
+  await app.register(multipart, {
+    limits: { files: 1, fileSize: config.maxUploadBytes }
+  });
+  await app.register(websocket, {
+    options: { maxPayload: Math.min(config.maxUploadBytes, 1024 * 1024) }
+  });
+
+  app.setErrorHandler(errorHandler);
+  app.addHook("onClose", async () => manager.close());
+
+  const authenticate = (request: FastifyRequest): AuthContext => {
+    const token = request.cookies.omc_session;
+    if (!token) throw new AppError(401, "UNAUTHENTICATED", "请先登录");
+    const tokenHash = hash(token);
+    const row = manager.db.prepare(`
+      SELECT u.*, s.expires_at, s.fingerprint_hash
+      FROM sessions s JOIN users u ON u.uuid = s.user_uuid
+      WHERE s.token_hash = ? AND s.expires_at > ?
+    `).get(tokenHash, now()) as DbRow | undefined;
+    if (!row) throw new AppError(401, "INVALID_SESSION", "登录已失效");
+    if (String(row.fingerprint_hash) !== fingerprint(request)) {
+      throw new AppError(401, "DEVICE_MISMATCH", "设备凭据不匹配，请重新登录");
+    }
+    return { user: sessionUser(row), tokenHash };
+  };
+
+  const requireRole = (request: FastifyRequest, roles: Role[]) => {
+    const auth = authenticate(request);
+    if (!roles.includes(auth.user.role)) {
+      throw new AppError(403, "FORBIDDEN", "权限不足");
+    }
+    return auth;
+  };
+
+  const requireMember = (conversationUuid: string, userUuid: string) => {
+    const membership = manager.db.prepare(`
+      SELECT 1 FROM conversation_members WHERE conversation_uuid = ? AND user_uuid = ?
+    `).get(conversationUuid, userUuid);
+    if (!membership) throw new AppError(404, "CONVERSATION_NOT_FOUND", "会话不存在");
+  };
+
+  const serializeMessage = (row: DbRow) => ({
+    uuid: String(row.uuid),
+    conversationUuid: String(row.conversation_uuid),
+    senderUuid: String(row.sender_uuid),
+    sender: row.username ? {
+      uuid: String(row.sender_uuid),
+      username: String(row.username),
+      displayName: String(row.display_name)
+    } : undefined,
+    kind: String(row.kind),
+    content: String(row.content),
+    attachmentHash: row.attachment_hash ? String(row.attachment_hash) : null,
+    attachment: row.attachment_hash ? {
+      hash: String(row.attachment_hash),
+      filename: String(row.attachment_filename),
+      mimeType: String(row.attachment_mime_type),
+      size: Number(row.attachment_size),
+      url: `/api/files/${String(row.attachment_hash)}`
+    } : null,
+    createdAt: String(row.created_at)
+  });
+
+  const broadcastMessage = (message: ReturnType<typeof serializeMessage>) => {
+    const members = manager.db.prepare(
+      "SELECT user_uuid FROM conversation_members WHERE conversation_uuid = ?"
+    ).all(message.conversationUuid) as Array<{ user_uuid: string }>;
+    const recipients = new Set(members.map((member) => member.user_uuid));
+    const payload = JSON.stringify({ type: "message.created", data: message });
+    for (const client of clients) {
+      if (recipients.has(client.userUuid) && client.socket.readyState === client.socket.OPEN) {
+        client.socket.send(payload);
+      }
+    }
+  };
+
+  const createMessage = (conversationUuid: string, senderUuid: string, input: z.infer<typeof messageSchema>) => {
+    requireMember(conversationUuid, senderUuid);
+    if (input.attachmentHash) {
+      const attachment = manager.db.prepare("SELECT 1 FROM attachments WHERE hash = ?").get(input.attachmentHash);
+      if (!attachment) throw new AppError(400, "ATTACHMENT_NOT_FOUND", "附件不存在");
+      const attachmentAccess = manager.db.prepare(`
+        SELECT 1 FROM attachment_uploaders
+        WHERE hash = ? AND user_uuid = ?
+        UNION ALL
+        SELECT 1 FROM messages
+        WHERE attachment_hash = ? AND conversation_uuid = ?
+        LIMIT 1
+      `).get(input.attachmentHash, senderUuid, input.attachmentHash, conversationUuid);
+      if (!attachmentAccess) {
+        throw new AppError(403, "ATTACHMENT_FORBIDDEN", "不能引用未上传或未在当前会话共享的附件");
+      }
+    }
+    const messageUuid = randomUUID();
+    const createdAt = now();
+    manager.db.prepare(`
+      INSERT INTO messages(uuid, conversation_uuid, sender_uuid, kind, content, attachment_hash, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(messageUuid, conversationUuid, senderUuid, input.kind, input.content, input.attachmentHash ?? null, createdAt);
+    const row = manager.db.prepare(`
+      SELECT m.*, u.username, u.display_name,
+             a.filename AS attachment_filename, a.mime_type AS attachment_mime_type,
+             a.size AS attachment_size
+      FROM messages m JOIN users u ON u.uuid = m.sender_uuid
+      LEFT JOIN attachments a ON a.hash = m.attachment_hash
+      WHERE m.uuid = ?
+    `).get(messageUuid) as DbRow;
+    const message = serializeMessage(row);
+    broadcastMessage(message);
+    return message;
+  };
+
+  app.get("/api/health", async () => ({
+    data: { status: "ok", workspace: manager.activeId, timestamp: now() }
+  }));
+
+  app.post("/api/auth/register", async (request, reply) => {
+    const body = z.object({
+      username: usernameSchema,
+      password: passwordSchema,
+      displayName: z.string().trim().min(1).max(64).optional()
+    }).parse(request.body);
+    const uuid = randomUUID();
+    const createdAt = now();
+    const passwordHash = await bcrypt.hash(body.password, 12);
+    let role: Role = "user";
+    try {
+      manager.db.transaction(() => {
+        const count = Number((manager.db.prepare("SELECT count(*) AS count FROM users").get() as { count: number }).count);
+        role = count === 0 ? "root" : "user";
+        manager.db.prepare(`
+          INSERT INTO users(uuid, username, password_hash, display_name, bio, role, created_at, updated_at)
+          VALUES (?, ?, ?, ?, '', ?, ?, ?)
+        `).run(uuid, body.username, passwordHash, body.displayName ?? body.username, role, createdAt, createdAt);
+      })();
+    } catch (error) {
+      if (isUniqueConstraint(error)) throw new AppError(409, "USERNAME_TAKEN", "用户名已被使用");
+      throw error;
+    }
+    const token = randomBytes(32).toString("base64url");
+    const expiresAt = new Date(Date.now() + config.sessionDays * 86_400_000).toISOString();
+    manager.db.prepare(`
+      INSERT INTO sessions(token_hash, user_uuid, fingerprint_hash, expires_at, created_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(hash(token), uuid, fingerprint(request), expiresAt, createdAt);
+    reply.setCookie("omc_session", token, {
+      httpOnly: true, sameSite: "lax", secure: config.secureCookies,
+      path: "/", expires: new Date(expiresAt)
+    });
+    const user = manager.db.prepare("SELECT * FROM users WHERE uuid = ?").get(uuid) as DbRow;
+    return reply.code(201).send({ data: { user: publicUser(user) } });
+  });
+
+  app.post("/api/auth/login", async (request, reply) => {
+    const body = z.object({ username: usernameSchema, password: z.string().min(1).max(128) }).parse(request.body);
+    const row = manager.db.prepare("SELECT * FROM users WHERE username = ? COLLATE NOCASE").get(body.username) as DbRow | undefined;
+    if (!row || !await bcrypt.compare(body.password, String(row.password_hash))) {
+      throw new AppError(401, "INVALID_CREDENTIALS", "用户名或密码错误");
+    }
+    const token = randomBytes(32).toString("base64url");
+    const expiresAt = new Date(Date.now() + config.sessionDays * 86_400_000).toISOString();
+    manager.db.prepare(`
+      INSERT INTO sessions(token_hash, user_uuid, fingerprint_hash, expires_at, created_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(hash(token), row.uuid, fingerprint(request), expiresAt, now());
+    reply.setCookie("omc_session", token, {
+      httpOnly: true, sameSite: "lax", secure: config.secureCookies,
+      path: "/", expires: new Date(expiresAt)
+    });
+    return { data: { user: publicUser(row) } };
+  });
+
+  app.post("/api/auth/logout", async (request, reply) => {
+    const auth = authenticate(request);
+    manager.db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(auth.tokenHash);
+    reply.clearCookie("omc_session", { path: "/" });
+    return { data: { success: true } };
+  });
+
+  const meHandler = async (request: FastifyRequest) => ({ data: { user: authenticate(request).user } });
+  app.get("/api/auth/me", meHandler);
+  app.get("/api/auth/session", meHandler);
+  app.get("/api/session", meHandler);
+
+  app.patch("/api/users/me", async (request) => {
+    const auth = authenticate(request);
+    const body = z.object({
+      username: usernameSchema.optional(),
+      displayName: z.string().trim().min(1).max(64).optional(),
+      bio: z.string().max(500).optional()
+    }).refine((value) => Object.keys(value).length > 0, "至少提供一个修改项").parse(request.body);
+    const current = manager.db.prepare("SELECT * FROM users WHERE uuid = ?").get(auth.user.uuid) as DbRow;
+    try {
+      manager.db.prepare(`
+        UPDATE users SET username = ?, display_name = ?, bio = ?, updated_at = ? WHERE uuid = ?
+      `).run(
+        body.username ?? current.username,
+        body.displayName ?? current.display_name,
+        body.bio ?? current.bio,
+        now(),
+        auth.user.uuid
+      );
+    } catch (error) {
+      if (isUniqueConstraint(error)) throw new AppError(409, "USERNAME_TAKEN", "用户名已被使用");
+      throw error;
+    }
+    const updated = manager.db.prepare("SELECT * FROM users WHERE uuid = ?").get(auth.user.uuid) as DbRow;
+    return { data: { user: publicUser(updated) } };
+  });
+
+  app.get("/api/users/search", async (request) => {
+    const auth = authenticate(request);
+    const { q } = z.object({ q: z.string().trim().min(1).max(64) }).parse(request.query);
+    const row = manager.db.prepare(`
+      SELECT * FROM users WHERE uuid = ? OR username = ? COLLATE NOCASE LIMIT 1
+    `).get(q, q) as DbRow | undefined;
+    return { data: { user: row && row.uuid !== auth.user.uuid ? publicUser(row) : null } };
+  });
+
+  app.get("/api/contacts", async (request) => {
+    const auth = authenticate(request);
+    const rows = manager.db.prepare(`
+      SELECT u.* FROM friendships f
+      JOIN users u ON u.uuid = CASE WHEN f.user_a = ? THEN f.user_b ELSE f.user_a END
+      WHERE f.user_a = ? OR f.user_b = ? ORDER BY u.display_name COLLATE NOCASE
+    `).all(auth.user.uuid, auth.user.uuid, auth.user.uuid) as DbRow[];
+    return { data: { contacts: rows.map(publicUser) } };
+  });
+
+  app.get("/api/contacts/requests", async (request) => {
+    const auth = authenticate(request);
+    const rows = manager.db.prepare(`
+      SELECT r.*, fu.username AS from_username, fu.display_name AS from_display_name,
+             tu.username AS to_username, tu.display_name AS to_display_name
+      FROM friend_requests r
+      JOIN users fu ON fu.uuid = r.from_user JOIN users tu ON tu.uuid = r.to_user
+      WHERE (r.from_user = ? OR r.to_user = ?) AND r.status = 'pending'
+      ORDER BY r.created_at DESC
+    `).all(auth.user.uuid, auth.user.uuid) as DbRow[];
+    return {
+      data: {
+        requests: rows.map((row) => ({
+          uuid: row.uuid, status: row.status, createdAt: row.created_at,
+          direction: row.from_user === auth.user.uuid ? "outgoing" : "incoming",
+          from: { uuid: row.from_user, username: row.from_username, displayName: row.from_display_name },
+          to: { uuid: row.to_user, username: row.to_username, displayName: row.to_display_name }
+        }))
+      }
+    };
+  });
+
+  app.post("/api/contacts/requests", async (request, reply) => {
+    const auth = authenticate(request);
+    const body = z.object({ identifier: z.string().trim().min(1).max(64) }).parse(request.body);
+    const target = manager.db.prepare(
+      "SELECT * FROM users WHERE uuid = ? OR username = ? COLLATE NOCASE LIMIT 1"
+    ).get(body.identifier, body.identifier) as DbRow | undefined;
+    if (!target) throw new AppError(404, "USER_NOT_FOUND", "未找到用户");
+    if (target.uuid === auth.user.uuid) throw new AppError(400, "SELF_REQUEST", "不能添加自己为好友");
+    const [userA, userB] = [auth.user.uuid, String(target.uuid)].sort();
+    if (manager.db.prepare("SELECT 1 FROM friendships WHERE user_a = ? AND user_b = ?").get(userA, userB)) {
+      throw new AppError(409, "ALREADY_FRIENDS", "已经是好友");
+    }
+    const inverse = manager.db.prepare(`
+      SELECT uuid FROM friend_requests WHERE from_user = ? AND to_user = ? AND status = 'pending'
+    `).get(target.uuid, auth.user.uuid) as { uuid: string } | undefined;
+    if (inverse) throw new AppError(409, "INCOMING_REQUEST_EXISTS", "对方已向你发送好友申请");
+    const requestUuid = randomUUID();
+    try {
+      manager.db.prepare(`
+        INSERT INTO friend_requests(uuid, from_user, to_user, status, created_at)
+        VALUES (?, ?, ?, 'pending', ?)
+      `).run(requestUuid, auth.user.uuid, target.uuid, now());
+    } catch (error) {
+      if (isUniqueConstraint(error)) throw new AppError(409, "REQUEST_EXISTS", "好友申请已存在");
+      throw error;
+    }
+    return reply.code(201).send({ data: { uuid: requestUuid, status: "pending" } });
+  });
+
+  const respondFriendRequest = (requestUuid: string, userUuid: string, action: "accept" | "reject") => {
+    const row = manager.db.prepare(`
+      SELECT * FROM friend_requests WHERE uuid = ? AND to_user = ? AND status = 'pending'
+    `).get(requestUuid, userUuid) as DbRow | undefined;
+    if (!row) throw new AppError(404, "REQUEST_NOT_FOUND", "好友申请不存在");
+    manager.db.transaction(() => {
+      manager.db.prepare(`
+        UPDATE friend_requests SET status = ?, responded_at = ? WHERE uuid = ?
+      `).run(action === "accept" ? "accepted" : "rejected", now(), requestUuid);
+      if (action === "accept") {
+        const [userA, userB] = [String(row.from_user), String(row.to_user)].sort();
+        manager.db.prepare(`
+          INSERT OR IGNORE INTO friendships(user_a, user_b, created_at) VALUES (?, ?, ?)
+        `).run(userA, userB, now());
+      }
+    })();
+  };
+
+  for (const action of ["accept", "reject"] as const) {
+    app.post(`/api/contacts/requests/:id/${action}`, async (request) => {
+      const auth = authenticate(request);
+      const { id } = z.object({ id: uuidSchema }).parse(request.params);
+      respondFriendRequest(id, auth.user.uuid, action);
+      return { data: { uuid: id, status: action === "accept" ? "accepted" : "rejected" } };
+    });
+  }
+
+  app.patch("/api/contacts/requests/:id", async (request) => {
+    const auth = authenticate(request);
+    const { id } = z.object({ id: uuidSchema }).parse(request.params);
+    const { action } = z.object({ action: z.enum(["accept", "reject"]) }).parse(request.body);
+    respondFriendRequest(id, auth.user.uuid, action);
+    return { data: { uuid: id, status: action === "accept" ? "accepted" : "rejected" } };
+  });
+
+  app.delete("/api/contacts/:id", async (request, reply) => {
+    const auth = authenticate(request);
+    const { id } = z.object({ id: uuidSchema }).parse(request.params);
+    const [userA, userB] = [auth.user.uuid, id].sort();
+    const result = manager.db.prepare("DELETE FROM friendships WHERE user_a = ? AND user_b = ?").run(userA, userB);
+    if (!result.changes) throw new AppError(404, "CONTACT_NOT_FOUND", "联系人不存在");
+    return reply.code(204).send();
+  });
+
+  app.get("/api/conversations", async (request) => {
+    const auth = authenticate(request);
+    const conversations = manager.db.prepare(`
+      SELECT c.*,
+        (SELECT content FROM messages WHERE conversation_uuid = c.uuid ORDER BY created_at DESC, uuid DESC LIMIT 1) AS last_content,
+        (SELECT created_at FROM messages WHERE conversation_uuid = c.uuid ORDER BY created_at DESC, uuid DESC LIMIT 1) AS last_message_at
+      FROM conversations c JOIN conversation_members cm ON cm.conversation_uuid = c.uuid
+      WHERE cm.user_uuid = ? ORDER BY COALESCE(last_message_at, c.created_at) DESC
+    `).all(auth.user.uuid) as DbRow[];
+    const memberStatement = manager.db.prepare(`
+      SELECT u.* FROM conversation_members cm JOIN users u ON u.uuid = cm.user_uuid
+      WHERE cm.conversation_uuid = ? ORDER BY u.display_name COLLATE NOCASE
+    `);
+    return {
+      data: {
+        conversations: conversations.map((conversation) => ({
+          uuid: conversation.uuid,
+          kind: conversation.kind,
+          name: conversation.name,
+          createdAt: conversation.created_at,
+          lastMessage: conversation.last_message_at ? {
+            content: conversation.last_content, createdAt: conversation.last_message_at
+          } : null,
+          members: (memberStatement.all(conversation.uuid) as DbRow[]).map(publicUser)
+        }))
+      }
+    };
+  });
+
+  app.post("/api/conversations/direct", async (request, reply) => {
+    const auth = authenticate(request);
+    const body = z.object({ userId: z.string().min(1).max(64).optional(), identifier: z.string().min(1).max(64).optional() })
+      .refine((value) => value.userId || value.identifier, "缺少用户标识").parse(request.body);
+    const identifier = body.userId ?? body.identifier;
+    const target = manager.db.prepare(
+      "SELECT * FROM users WHERE uuid = ? OR username = ? COLLATE NOCASE LIMIT 1"
+    ).get(identifier, identifier) as DbRow | undefined;
+    if (!target || target.uuid === auth.user.uuid) throw new AppError(404, "USER_NOT_FOUND", "未找到用户");
+    const pair = [auth.user.uuid, String(target.uuid)].sort();
+    const friendship = manager.db.prepare(
+      "SELECT 1 FROM friendships WHERE user_a = ? AND user_b = ?"
+    ).get(pair[0], pair[1]);
+    if (!friendship) throw new AppError(403, "NOT_FRIENDS", "只能与好友创建私聊");
+    const pairKey = pair.join(":");
+    const existing = manager.db.prepare("SELECT conversation_uuid FROM direct_pairs WHERE pair_key = ?").get(pairKey) as { conversation_uuid: string } | undefined;
+    if (existing) return { data: { uuid: existing.conversation_uuid, created: false } };
+    const conversationUuid = randomUUID();
+    const createdAt = now();
+    manager.db.transaction(() => {
+      manager.db.prepare(`
+        INSERT INTO conversations(uuid, kind, name, created_by, created_at) VALUES (?, 'direct', NULL, ?, ?)
+      `).run(conversationUuid, auth.user.uuid, createdAt);
+      const insertMember = manager.db.prepare(`
+        INSERT INTO conversation_members(conversation_uuid, user_uuid, joined_at) VALUES (?, ?, ?)
+      `);
+      insertMember.run(conversationUuid, pair[0], createdAt);
+      insertMember.run(conversationUuid, pair[1], createdAt);
+      manager.db.prepare("INSERT INTO direct_pairs(pair_key, conversation_uuid) VALUES (?, ?)").run(pairKey, conversationUuid);
+    })();
+    return reply.code(201).send({ data: { uuid: conversationUuid, created: true } });
+  });
+
+  app.post("/api/conversations/groups", async (request, reply) => {
+    const auth = authenticate(request);
+    const body = z.object({
+      name: z.string().trim().min(1).max(80),
+      memberIds: z.array(uuidSchema).min(1).max(499)
+    }).parse(request.body);
+    const requestedMembers = [...new Set(body.memberIds)].filter((id) => id !== auth.user.uuid);
+    if (requestedMembers.length === 0) {
+      throw new AppError(400, "MEMBERS_REQUIRED", "群聊至少需要一位其他成员");
+    }
+    const friendRows = manager.db.prepare(`
+      SELECT CASE WHEN user_a = ? THEN user_b ELSE user_a END AS friend_uuid
+      FROM friendships WHERE user_a = ? OR user_b = ?
+    `).all(auth.user.uuid, auth.user.uuid, auth.user.uuid) as Array<{ friend_uuid: string }>;
+    const friendIds = new Set(friendRows.map((row) => row.friend_uuid));
+    if (requestedMembers.some((id) => !friendIds.has(id))) {
+      throw new AppError(403, "MEMBERS_NOT_FRIENDS", "普通用户只能邀请自己的好友");
+    }
+    const memberIds = [auth.user.uuid, ...requestedMembers];
+    const conversationUuid = randomUUID();
+    const createdAt = now();
+    manager.db.transaction(() => {
+      manager.db.prepare(`
+        INSERT INTO conversations(uuid, kind, name, created_by, created_at) VALUES (?, 'group', ?, ?, ?)
+      `).run(conversationUuid, body.name, auth.user.uuid, createdAt);
+      const insert = manager.db.prepare(`
+        INSERT INTO conversation_members(conversation_uuid, user_uuid, joined_at) VALUES (?, ?, ?)
+      `);
+      for (const memberId of memberIds) insert.run(conversationUuid, memberId, createdAt);
+    })();
+    return reply.code(201).send({ data: { uuid: conversationUuid, name: body.name, memberIds } });
+  });
+
+  app.get("/api/conversations/:id/messages", async (request) => {
+    const auth = authenticate(request);
+    const { id } = z.object({ id: uuidSchema }).parse(request.params);
+    const { cursor, limit } = z.object({
+      cursor: z.string().datetime().optional(),
+      limit: z.coerce.number().int().min(1).max(100).default(50)
+    }).parse(request.query);
+    requireMember(id, auth.user.uuid);
+    const rows = manager.db.prepare(`
+      SELECT m.*, u.username, u.display_name,
+             a.filename AS attachment_filename, a.mime_type AS attachment_mime_type,
+             a.size AS attachment_size
+      FROM messages m JOIN users u ON u.uuid = m.sender_uuid
+      LEFT JOIN attachments a ON a.hash = m.attachment_hash
+      WHERE m.conversation_uuid = ? AND (? IS NULL OR m.created_at < ?)
+      ORDER BY m.created_at DESC, m.uuid DESC LIMIT ?
+    `).all(id, cursor ?? null, cursor ?? null, limit + 1) as DbRow[];
+    const hasMore = rows.length > limit;
+    const page = rows.slice(0, limit);
+    return {
+      data: {
+        messages: page.map(serializeMessage).reverse(),
+        nextCursor: hasMore ? String(page[page.length - 1]?.created_at) : null
+      }
+    };
+  });
+
+  app.post("/api/conversations/:id/messages", async (request, reply) => {
+    const auth = authenticate(request);
+    const { id } = z.object({ id: uuidSchema }).parse(request.params);
+    const input = messageSchema.parse(request.body);
+    return reply.code(201).send({ data: { message: createMessage(id, auth.user.uuid, input) } });
+  });
+
+  app.post("/api/files", async (request, reply) => {
+    const auth = authenticate(request);
+    const part = await request.file();
+    if (!part) throw new AppError(400, "FILE_REQUIRED", "请选择文件");
+    const temporary = path.join(config.dataDir, `.upload-${randomUUID()}`);
+    const digest = createHash("sha256");
+    let size = 0;
+    const sink = fs.createWriteStream(temporary, { mode: 0o600 });
+    part.file.on("data", (chunk: Buffer) => {
+      digest.update(chunk);
+      size += chunk.length;
+    });
+    try {
+      await pipeline(part.file, sink);
+      if (part.file.truncated) throw new AppError(413, "FILE_TOO_LARGE", "文件超过大小限制");
+      const sha256 = digest.digest("hex");
+      const destination = path.join(manager.blobsDir, sha256);
+      if (fs.existsSync(destination)) fs.unlinkSync(temporary);
+      else fs.renameSync(temporary, destination);
+      const createdAt = now();
+      manager.db.transaction(() => {
+        manager.db.prepare(`
+          INSERT OR IGNORE INTO attachments(hash, filename, mime_type, size, created_by, created_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(sha256, part.filename || "file", part.mimetype || "application/octet-stream", size, auth.user.uuid, createdAt);
+        manager.db.prepare(`
+          INSERT OR IGNORE INTO attachment_uploaders(hash, user_uuid, created_at) VALUES (?, ?, ?)
+        `).run(sha256, auth.user.uuid, createdAt);
+      })();
+      const attachment = manager.db.prepare("SELECT * FROM attachments WHERE hash = ?").get(sha256) as DbRow;
+      return reply.code(201).send({
+        data: {
+          attachment: {
+            hash: attachment.hash, filename: attachment.filename, mimeType: attachment.mime_type,
+            size: attachment.size, url: `/api/files/${attachment.hash}`, createdAt: attachment.created_at
+          }
+        }
+      });
+    } catch (error) {
+      if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
+      throw error;
+    }
+  });
+
+  app.get("/api/files/:hash", async (request, reply) => {
+    const auth = authenticate(request);
+    const { hash: attachmentHash } = z.object({ hash: z.string().regex(/^[a-f0-9]{64}$/) }).parse(request.params);
+    const attachment = manager.db.prepare(`
+      SELECT a.* FROM attachments a
+      WHERE a.hash = ? AND (
+        EXISTS (
+          SELECT 1 FROM attachment_uploaders au
+          WHERE au.hash = a.hash AND au.user_uuid = ?
+        )
+        OR EXISTS (
+          SELECT 1 FROM messages m
+          JOIN conversation_members cm ON cm.conversation_uuid = m.conversation_uuid
+          WHERE m.attachment_hash = a.hash AND cm.user_uuid = ?
+        )
+      )
+    `).get(attachmentHash, auth.user.uuid, auth.user.uuid) as DbRow | undefined;
+    const filename = path.join(manager.blobsDir, attachmentHash);
+    if (!attachment || !fs.existsSync(filename)) throw new AppError(404, "FILE_NOT_FOUND", "文件不存在");
+    const safeName = String(attachment.filename).replace(/["\r\n]/g, "_");
+    reply.header("Content-Type", String(attachment.mime_type));
+    reply.header("Content-Length", String(attachment.size));
+    reply.header("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(safeName)}`);
+    return reply.send(fs.createReadStream(filename));
+  });
+
+  app.get("/api/admin/stats", async (request) => {
+    requireRole(request, ["root", "admin"]);
+    const scalar = (sql: string) => Number((manager.db.prepare(sql).get() as { count: number }).count);
+    const activeThreshold = new Date(Date.now() - 5 * 60_000).toISOString();
+    return {
+      data: {
+        users: scalar("SELECT count(*) AS count FROM users"),
+        messages: scalar("SELECT count(*) AS count FROM messages"),
+        conversations: scalar("SELECT count(*) AS count FROM conversations"),
+        attachments: scalar("SELECT count(*) AS count FROM attachments"),
+        onlineUsers: new Set([...clients].map((client) => client.userUuid)).size,
+        recentlyAuthenticatedUsers: Number((manager.db.prepare(
+          "SELECT count(DISTINCT user_uuid) AS count FROM sessions WHERE created_at > ?"
+        ).get(activeThreshold) as { count: number }).count),
+        storageBytes: fileSize(config.dataDir),
+        uptimeSeconds: Math.floor(process.uptime()),
+        workspace: manager.activeId
+      }
+    };
+  });
+
+  app.get("/api/admin/users", async (request) => {
+    requireRole(request, ["root", "admin"]);
+    const query = z.object({
+      q: z.string().trim().max(64).optional(),
+      limit: z.coerce.number().int().min(1).max(200).default(100)
+    }).parse(request.query);
+    const pattern = `%${query.q ?? ""}%`;
+    const users = manager.db.prepare(`
+      SELECT * FROM users WHERE username LIKE ? OR display_name LIKE ?
+      ORDER BY created_at ASC LIMIT ?
+    `).all(pattern, pattern, query.limit) as DbRow[];
+    return { data: { users: users.map(publicUser) } };
+  });
+
+  app.patch("/api/admin/users/:id/role", async (request) => {
+    const auth = requireRole(request, ["root"]);
+    const { id } = z.object({ id: uuidSchema }).parse(request.params);
+    const { role } = z.object({ role: roleSchema }).parse(request.body);
+    const target = manager.db.prepare("SELECT * FROM users WHERE uuid = ?").get(id) as DbRow | undefined;
+    if (!target) throw new AppError(404, "USER_NOT_FOUND", "未找到用户");
+    if (target.role === "root" && role !== "root") {
+      const roots = Number((manager.db.prepare("SELECT count(*) AS count FROM users WHERE role = 'root'").get() as { count: number }).count);
+      if (roots <= 1) throw new AppError(409, "LAST_ROOT", "不能移除最后一个 root");
+    }
+    if (id === auth.user.uuid && role !== "root") {
+      throw new AppError(409, "SELF_DEMOTION", "不能降低自己的 root 权限");
+    }
+    manager.db.prepare("UPDATE users SET role = ?, updated_at = ? WHERE uuid = ?").run(role, now(), id);
+    const updated = manager.db.prepare("SELECT * FROM users WHERE uuid = ?").get(id) as DbRow;
+    return { data: { user: publicUser(updated) } };
+  });
+
+  app.post("/api/admin/users/:id/password", async (request) => {
+    const auth = requireRole(request, ["root", "admin"]);
+    const { id } = z.object({ id: uuidSchema }).parse(request.params);
+    const { password } = z.object({ password: passwordSchema }).parse(request.body);
+    const target = manager.db.prepare("SELECT * FROM users WHERE uuid = ?").get(id) as DbRow | undefined;
+    if (!target) throw new AppError(404, "USER_NOT_FOUND", "未找到用户");
+    if (auth.user.role === "admin" && target.role !== "user") {
+      throw new AppError(403, "PASSWORD_RESET_FORBIDDEN", "管理员只能重置普通用户密码");
+    }
+    const passwordHash = await bcrypt.hash(password, 12);
+    manager.db.transaction(() => {
+      manager.db.prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE uuid = ?")
+        .run(passwordHash, now(), id);
+      manager.db.prepare("DELETE FROM sessions WHERE user_uuid = ?").run(id);
+    })();
+    return { data: { success: true, sessionsRevoked: true } };
+  });
+
+  app.post("/api/admin/groups", async (request, reply) => {
+    const auth = requireRole(request, ["root", "admin"]);
+    const body = z.object({
+      name: z.string().trim().min(1).max(80),
+      memberIds: z.array(uuidSchema).max(500).default([])
+    }).parse(request.body);
+    const memberIds = [...new Set([auth.user.uuid, ...body.memberIds])];
+    const found = Number((manager.db.prepare(
+      `SELECT count(*) AS count FROM users WHERE uuid IN (${memberIds.map(() => "?").join(",")})`
+    ).get(...memberIds) as { count: number }).count);
+    if (found !== memberIds.length) throw new AppError(400, "INVALID_MEMBERS", "包含不存在的群成员");
+    const conversationUuid = randomUUID();
+    const createdAt = now();
+    manager.db.transaction(() => {
+      manager.db.prepare(`
+        INSERT INTO conversations(uuid, kind, name, created_by, created_at) VALUES (?, 'group', ?, ?, ?)
+      `).run(conversationUuid, body.name, auth.user.uuid, createdAt);
+      const insert = manager.db.prepare(`
+        INSERT INTO conversation_members(conversation_uuid, user_uuid, joined_at) VALUES (?, ?, ?)
+      `);
+      for (const memberId of memberIds) insert.run(conversationUuid, memberId, createdAt);
+    })();
+    return reply.code(201).send({ data: { uuid: conversationUuid, name: body.name, memberIds } });
+  });
+
+  app.get("/api/admin/workspaces", async (request) => {
+    requireRole(request, ["root", "admin"]);
+    return { data: { workspaces: manager.list() } };
+  });
+
+  app.post("/api/admin/workspaces", async (request, reply) => {
+    requireRole(request, ["root"]);
+    const body = z.object({
+      id: z.string().trim().min(1).max(48),
+      name: z.string().trim().min(1).max(80)
+    }).parse(request.body);
+    return reply.code(201).send({ data: { workspace: manager.create(body.id, body.name) } });
+  });
+
+  app.post("/api/admin/workspaces/:id/snapshot", async (request, reply) => {
+    requireRole(request, ["root", "admin"]);
+    const { id } = z.object({ id: z.string().min(1).max(48) }).parse(request.params);
+    const snapshot = await manager.snapshot(id);
+    return reply.code(201).send({ data: { snapshot } });
+  });
+
+  app.post("/api/admin/workspaces/:id/switch", async (request) => {
+    requireRole(request, ["root"]);
+    const { id } = z.object({ id: z.string().min(1).max(48) }).parse(request.params);
+    for (const client of clients) client.socket.close(1012, "Workspace switched");
+    clients.clear();
+    manager.switch(id);
+    return { data: { active: id, reauthenticationRequired: true } };
+  });
+
+  const wsHandler = (socket: WebSocket, request: FastifyRequest) => {
+    const originHeader = request.headers.origin;
+    if (originHeader) {
+      let allowed = false;
+      try {
+        const parsedOrigin = new URL(originHeader);
+        allowed = parsedOrigin.host === request.headers.host || config.corsOrigins === true;
+        if (!allowed && Array.isArray(config.corsOrigins)) {
+          allowed = config.corsOrigins.some((candidate) => {
+            try {
+              return new URL(candidate).origin === parsedOrigin.origin;
+            } catch {
+              return candidate === originHeader;
+            }
+          });
+        }
+      } catch {
+        allowed = false;
+      }
+      if (!allowed) {
+        socket.close(1008, "Origin not allowed");
+        return;
+      }
+    }
+    let auth: AuthContext;
+    try {
+      auth = authenticate(request);
+    } catch {
+      socket.close(1008, "Unauthenticated");
+      return;
+    }
+    const client = { socket, userUuid: auth.user.uuid };
+    clients.add(client);
+    socket.send(JSON.stringify({ type: "ready", data: { userUuid: auth.user.uuid } }));
+    socket.on("message", (raw) => {
+      try {
+        const envelope = z.object({
+          type: z.literal("message.send"),
+          data: messageObject.extend({ conversationUuid: uuidSchema })
+        }).refine(
+          (value) => value.data.content.length > 0 || value.data.attachmentHash,
+          "消息内容不能为空"
+        ).parse(JSON.parse(raw.toString()));
+        const { conversationUuid, ...input } = envelope.data;
+        createMessage(conversationUuid, auth.user.uuid, input);
+      } catch (error) {
+        const message = error instanceof AppError ? error.message : "WebSocket 消息无效";
+        socket.send(JSON.stringify({ type: "error", error: { code: "INVALID_MESSAGE", message } }));
+      }
+    });
+    socket.on("close", () => clients.delete(client));
+    socket.on("error", () => clients.delete(client));
+  };
+  app.get("/api/ws", { websocket: true }, wsHandler);
+  app.get("/ws", { websocket: true }, wsHandler);
+
+  if (config.webRoot && fs.existsSync(config.webRoot)) {
+    await app.register(fastifyStatic, {
+      root: config.webRoot,
+      prefix: "/",
+      wildcard: false
+    });
+    app.setNotFoundHandler((request, reply) => {
+      if (request.method === "GET" && !request.url.startsWith("/api/") && request.url !== "/ws") {
+        return reply.sendFile("index.html");
+      }
+      return reply.code(404).send({ error: { code: "NOT_FOUND", message: "资源不存在" } });
+    });
+  }
+
+  return app;
+}

@@ -1,0 +1,22 @@
+{
+  "name": "ohhh-my-chat",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A self-hosted LAN chat application for teams and events.",
+  "license": "UNLICENSED",
+  "packageManager": "pnpm@11.9.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @ohhhmychat/server --filter @ohhhmychat/web dev",
+    "dev:server": "pnpm --filter @ohhhmychat/server dev",
+    "dev:web": "pnpm --filter @ohhhmychat/web dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "lint": "pnpm -r lint",
+    "start": "pnpm --filter @ohhhmychat/server start",
+    "check": "pnpm typecheck && pnpm test && pnpm build"
+  }
+}

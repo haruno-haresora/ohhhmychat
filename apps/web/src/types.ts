@@ -1,0 +1,100 @@
+export type Role = "root" | "admin" | "user";
+export type Presence = "online" | "away" | "offline";
+export type ThemePreference = "system" | "light" | "dark";
+export type FontPreference = "sans" | "serif";
+export type Locale = "zh-CN" | "en";
+
+export interface User {
+  id: string;
+  username: string;
+  displayName: string;
+  bio?: string;
+  role: Role;
+  avatarUrl?: string;
+  presence?: Presence;
+}
+
+export interface Conversation {
+  id: string;
+  name: string;
+  type: "direct" | "group";
+  avatarUrl?: string;
+  participants?: User[];
+  lastMessage?: string;
+  lastMessageAt?: string;
+  unreadCount?: number;
+  muted?: boolean;
+}
+
+export interface Attachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  url: string;
+  thumbnailUrl?: string;
+}
+
+export interface Message {
+  id: string;
+  conversationId: string;
+  sender: User;
+  content: string;
+  createdAt: string;
+  editedAt?: string;
+  markdown?: boolean;
+  status?: "sending" | "sent" | "failed";
+  attachments?: Attachment[];
+  replyTo?: Pick<Message, "id" | "content" | "sender">;
+}
+
+export interface ContactRequest {
+  id: string;
+  direction: "incoming" | "outgoing";
+  status: "pending" | "accepted" | "declined";
+  user: User;
+  createdAt: string;
+  message?: string;
+}
+
+export interface AdminStats {
+  users: number;
+  onlineUsers: number;
+  messages: number;
+  conversations: number;
+  storageBytes: number;
+  files: number;
+  uptimeSeconds?: number;
+}
+
+export interface Workspace {
+  id: string;
+  name: string;
+  createdAt: string;
+  active: boolean;
+}
+
+export interface WorkspaceSnapshot {
+  filename: string;
+  createdAt: string;
+}
+
+export interface ApiList<T> {
+  items: T[];
+  nextCursor?: string;
+}
+
+export interface AuthPayload {
+  user: User;
+  token?: string;
+}
+
+export interface WsEvent {
+  type:
+    | "message.created"
+    | "message.updated"
+    | "presence.changed"
+    | "conversation.updated"
+    | "contact.requested";
+  payload: unknown;
+}

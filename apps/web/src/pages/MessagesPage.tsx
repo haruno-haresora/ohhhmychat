@@ -1,0 +1,756 @@
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+} from "react";
+import {
+  ArrowLeft,
+  CheckCheck,
+  ChevronDown,
+  File as FileIcon,
+  Hash,
+  Image as ImageIcon,
+  Info,
+  MessageCircle,
+  Mic,
+  MicOff,
+  Paperclip,
+  Plus,
+  Search,
+  Send,
+  Users,
+  X,
+} from "lucide-react";
+import { useTranslation } from "react-i18next";
+import clsx from "clsx";
+import { api, normalizeMessage, unwrapList } from "../lib/api";
+import { chatSocket } from "../lib/socket";
+import type { Attachment, Conversation, Message, User, WsEvent } from "../types";
+import { Avatar, Button, EmptyState, Modal, Spinner, TextField } from "../components/ui";
+import { Markdown } from "../components/Markdown";
+
+function formatTime(value?: string) {
+  if (!value) return "";
+  const date = new Date(value);
+  return new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" }).format(date);
+}
+
+function formatSize(size: number) {
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 ** 2) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / 1024 ** 2).toFixed(1)} MB`;
+}
+
+export function MessagesPage({ currentUser }: { currentUser: User }) {
+  const { t } = useTranslation();
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [selectedId, setSelectedId] = useState<string>();
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [search, setSearch] = useState("");
+  const [text, setText] = useState("");
+  const [markdown, setMarkdown] = useState(false);
+  const [loadingList, setLoadingList] = useState(true);
+  const [loadingMessages, setLoadingMessages] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [connected, setConnected] = useState(false);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [uploading, setUploading] = useState<string>();
+  const [recording, setRecording] = useState(false);
+  const [groupOpen, setGroupOpen] = useState(false);
+  const [groupName, setGroupName] = useState("");
+  const [groupContacts, setGroupContacts] = useState<User[]>([]);
+  const [groupMemberIds, setGroupMemberIds] = useState<string[]>([]);
+  const [groupBusy, setGroupBusy] = useState(false);
+  const [groupContactsLoading, setGroupContactsLoading] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [error, setError] = useState("");
+  const endRef = useRef<HTMLDivElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const recorderRef = useRef<MediaRecorder>();
+  const recordingStreamRef = useRef<MediaStream>();
+  const recordingChunksRef = useRef<Blob[]>([]);
+
+  useEffect(() => {
+    api.conversations
+      .list()
+      .then((result) => {
+        const items = unwrapList(result).map((conversation) => {
+          if (conversation.type !== "direct") return conversation;
+          const peerNames = conversation.participants
+            ?.filter((participant) => participant.id !== currentUser.id)
+            .map((participant) => participant.displayName)
+            .filter(Boolean);
+          return peerNames?.length ? { ...conversation, name: peerNames.join(", ") } : conversation;
+        });
+        setConversations(items);
+        const requested = sessionStorage.getItem("ohhh-open-conversation");
+        if (requested) sessionStorage.removeItem("ohhh-open-conversation");
+        if (requested && items.some((conversation) => conversation.id === requested)) {
+          setSelectedId(requested);
+        } else if (window.innerWidth >= 768 && items[0]) {
+          setSelectedId(items[0].id);
+        }
+      })
+      .catch((reason: unknown) => setError(reason instanceof Error ? reason.message : t("chat.loadFailed")))
+      .finally(() => setLoadingList(false));
+  }, []);
+
+  useEffect(() => {
+    chatSocket.connect();
+    const unsubscribeState = chatSocket.subscribeState(setConnected);
+    const unsubscribe = chatSocket.subscribe((event) => consumeSocketEvent(event));
+    return () => {
+      unsubscribe();
+      unsubscribeState();
+    };
+  }, [selectedId]);
+
+  const consumeSocketEvent = (event: WsEvent) => {
+    if (event.type === "message.created") {
+      const incoming = normalizeMessage(event.payload);
+      if (incoming.conversationId === selectedId) {
+        setMessages((items) =>
+          items.some((message) => message.id === incoming.id) ? items : [...items, incoming],
+        );
+      }
+      setConversations((items) =>
+        items.map((conversation) =>
+          conversation.id === incoming.conversationId
+            ? { ...conversation, lastMessage: incoming.content, lastMessageAt: incoming.createdAt }
+            : conversation,
+        ),
+      );
+    }
+  };
+
+  useEffect(() => {
+    if (!selectedId) return;
+    setLoadingMessages(true);
+    setMessages([]);
+    api.conversations
+      .messages(selectedId)
+      .then((result) => setMessages(unwrapList(result)))
+      .catch((reason: unknown) => setError(reason instanceof Error ? reason.message : t("chat.messagesLoadFailed")))
+      .finally(() => setLoadingMessages(false));
+  }, [selectedId]);
+
+  useEffect(() => endRef.current?.scrollIntoView({ behavior: "smooth" }), [messages, attachments]);
+
+  const selected = conversations.find((conversation) => conversation.id === selectedId);
+  const visibleConversations = useMemo(() => {
+    const query = search.trim().toLocaleLowerCase();
+    return query
+      ? conversations.filter(
+          (conversation) =>
+            conversation.name.toLocaleLowerCase().includes(query) ||
+            conversation.lastMessage?.toLocaleLowerCase().includes(query),
+        )
+      : conversations;
+  }, [conversations, search]);
+
+  const sendMessage = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!selectedId || (!text.trim() && attachments.length === 0) || sending) return;
+    const content = text.trim();
+    const pendingId = `pending-${crypto.randomUUID()}`;
+    const optimistic: Message = {
+      id: pendingId,
+      conversationId: selectedId,
+      sender: currentUser,
+      content,
+      createdAt: new Date().toISOString(),
+      markdown,
+      status: "sending",
+      attachments,
+    };
+    setMessages((items) => [...items, optimistic]);
+    setText("");
+    setAttachments([]);
+    setSending(true);
+    try {
+      const saved = await api.conversations.send(
+        selectedId,
+        content,
+        markdown,
+        optimistic.attachments ?? [],
+      );
+      setMessages((items) => [...items.filter((message) => message.id !== pendingId && message.id !== saved.id), saved]);
+    } catch {
+      setMessages((items) =>
+        items.map((message) => (message.id === pendingId ? { ...message, status: "failed" } : message)),
+      );
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const toggleRecording = async () => {
+    if (recording && recorderRef.current) {
+      recorderRef.current.stop();
+      setRecording(false);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      recordingStreamRef.current = stream;
+      recordingChunksRef.current = [];
+      recorder.addEventListener("dataavailable", (event) => {
+        if (event.data.size) recordingChunksRef.current.push(event.data);
+      });
+      recorder.addEventListener("stop", () => {
+        const blob = new Blob(recordingChunksRef.current, { type: recorder.mimeType || "audio/webm" });
+        recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
+        recordingStreamRef.current = undefined;
+        if (!blob.size) return;
+        const file = new File([blob], `voice-${new Date().toISOString().replaceAll(":", "-")}.webm`, {
+          type: blob.type,
+        });
+        setUploading(file.name);
+        api.files
+          .upload(file)
+          .then((attachment) => setAttachments([attachment]))
+          .catch((reason: unknown) =>
+            setError(reason instanceof Error ? reason.message : t("chat.uploadFailed")),
+          )
+          .finally(() => setUploading(undefined));
+      });
+      recorder.start();
+      recorderRef.current = recorder;
+      setRecording(true);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("chat.microphoneUnavailable"));
+    }
+  };
+
+  const upload = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setUploading(file.name);
+    try {
+      const attachment = await api.files.upload(file);
+      setAttachments([attachment]);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("chat.uploadFailed"));
+    } finally {
+      setUploading(undefined);
+    }
+  };
+
+  const openGroupDialog = async () => {
+    setGroupOpen(true);
+    if (groupContacts.length) return;
+    setGroupContactsLoading(true);
+    try {
+      const result = await api.contacts.list();
+      setGroupContacts(unwrapList(result));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("chat.contactsLoadFailed"));
+    } finally {
+      setGroupContactsLoading(false);
+    }
+  };
+
+  const createGroup = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!groupName.trim() || groupBusy) return;
+    setGroupBusy(true);
+    try {
+      const created = await api.conversations.createGroup(groupName.trim(), groupMemberIds);
+      const conversation: Conversation = {
+        ...created,
+        name: created.name || groupName.trim(),
+        type: "group",
+        participants: [
+          currentUser,
+          ...groupContacts.filter((contact) => groupMemberIds.includes(contact.id)),
+        ],
+      };
+      setConversations((items) => [conversation, ...items.filter((item) => item.id !== conversation.id)]);
+      setSelectedId(conversation.id);
+      setGroupOpen(false);
+      setGroupName("");
+      setGroupMemberIds([]);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("chat.createGroupFailed"));
+    } finally {
+      setGroupBusy(false);
+    }
+  };
+
+  return (
+    <div className="grid h-full min-h-0 md:grid-cols-[20rem_minmax(0,1fr)]">
+      <aside
+        className={clsx(
+          "min-h-0 border-line bg-surface md:block md:border-r",
+          selectedId ? "hidden" : "block",
+        )}
+      >
+        <header className="px-5 pb-3 pt-6">
+          <div className="mb-5 flex items-center justify-between">
+            <div>
+              <p className="text-xs font-medium uppercase tracking-[.16em] text-accent">Ohhh</p>
+              <h1 className="mt-1 text-2xl font-semibold tracking-[-.03em]">{t("chat.title")}</h1>
+            </div>
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label={t("chat.newGroup")}
+              title={t("chat.newGroup")}
+              onClick={() => void openGroupDialog()}
+            >
+              <Plus size={20} />
+            </Button>
+          </div>
+          <label className="relative block">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-muted" size={16} />
+            <input
+              className="h-10 w-full rounded-xl border border-line bg-raised pl-9 pr-3 text-sm outline-none transition focus:border-accent/40 focus:ring-4 focus:ring-accent/10"
+              placeholder={t("chat.search")}
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+            />
+          </label>
+        </header>
+        <div className="scrollbar h-[calc(100%-8.8rem)] overflow-y-auto px-2 pb-4">
+          {loadingList ? (
+            <div className="grid h-40 place-items-center text-muted">
+              <Spinner />
+            </div>
+          ) : visibleConversations.length === 0 ? (
+            <EmptyState icon={<MessageCircle />} title={t("chat.noConversations")} />
+          ) : (
+            visibleConversations.map((conversation) => (
+              <button
+                key={conversation.id}
+                className={clsx(
+                  "group flex w-full items-center gap-3 rounded-2xl px-3 py-3 text-left transition duration-300 ease-gentle",
+                  selectedId === conversation.id ? "bg-accent-soft" : "hover:bg-raised",
+                )}
+                onClick={() => setSelectedId(conversation.id)}
+              >
+                <Avatar
+                  name={conversation.name}
+                  online={conversation.participants?.some((person) => person.presence === "online")}
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-baseline justify-between gap-2">
+                    <strong className="truncate text-sm font-semibold">{conversation.name}</strong>
+                    <time className="shrink-0 text-[11px] text-muted">{formatTime(conversation.lastMessageAt)}</time>
+                  </span>
+                  <span className="mt-1 flex items-center gap-2">
+                    <span className="min-w-0 flex-1 truncate text-xs text-muted">
+                      {conversation.lastMessage || "—"}
+                    </span>
+                    {!!conversation.unreadCount && (
+                      <span className="grid min-w-5 place-items-center rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                        {conversation.unreadCount > 99 ? "99+" : conversation.unreadCount}
+                      </span>
+                    )}
+                  </span>
+                </span>
+              </button>
+            ))
+          )}
+        </div>
+      </aside>
+
+      <section
+        className={clsx(
+          "relative min-h-0 min-w-0 flex-col bg-canvas md:flex",
+          selectedId ? "flex" : "hidden",
+        )}
+      >
+        {!selected ? (
+          <EmptyState
+            icon={<MessageCircle size={25} />}
+            title={t("chat.empty")}
+            description={t("chat.emptyHint")}
+          />
+        ) : (
+          <>
+            <header className="flex h-[4.7rem] shrink-0 items-center gap-3 border-b border-line bg-surface/85 px-3 backdrop-blur-xl sm:px-5">
+              <Button
+                variant="ghost"
+                size="icon"
+                className="md:hidden"
+                onClick={() => setSelectedId(undefined)}
+                aria-label={t("chat.back")}
+              >
+                <ArrowLeft size={19} />
+              </Button>
+              <Avatar name={selected.name} />
+              <div className="min-w-0 flex-1">
+                <h2 className="truncate text-sm font-semibold">{selected.name}</h2>
+                <p className="mt-0.5 flex items-center gap-1.5 text-xs text-muted">
+                  {selected.type === "group" ? <Users size={12} /> : <span className="h-1.5 w-1.5 rounded-full bg-success" />}
+                  {selected.type === "group"
+                    ? t("chat.memberCount", { count: selected.participants?.length ?? 0 })
+                    : t("common.online")}
+                </p>
+              </div>
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label={t("chat.details")}
+                onClick={() => setDetailsOpen(true)}
+              >
+                <Info size={19} />
+              </Button>
+            </header>
+
+            {!connected && (
+              <div className="border-b border-[#d3a154]/30 bg-[#d3a154]/10 px-4 py-1.5 text-center text-xs text-[#98702f]">
+                {t("chat.connectionLost")}
+              </div>
+            )}
+            <div className="scrollbar min-h-0 flex-1 overflow-y-auto px-3 py-5 sm:px-7">
+              {loadingMessages ? (
+                <div className="grid h-full place-items-center text-muted">
+                  <Spinner />
+                </div>
+              ) : (
+                <div className="mx-auto max-w-3xl">
+                  <div className="mb-6 flex items-center gap-3 text-[11px] text-muted">
+                    <span className="h-px flex-1 bg-line" />
+                    {t("chat.today")}
+                    <span className="h-px flex-1 bg-line" />
+                  </div>
+                  {messages.map((message, index) => {
+                    const own = message.sender.id === currentUser.id;
+                    const grouped =
+                      index > 0 &&
+                      messages[index - 1]?.sender.id === message.sender.id &&
+                      new Date(message.createdAt).getTime() -
+                        new Date(messages[index - 1]?.createdAt ?? 0).getTime() <
+                        5 * 60_000;
+                    return (
+                      <article
+                        key={message.id}
+                        className={clsx("mb-1 flex gap-2.5", own ? "justify-end" : "justify-start", !grouped && "mt-4")}
+                      >
+                        {!own && !grouped ? (
+                          <Avatar user={message.sender} size="sm" />
+                        ) : !own ? (
+                          <span className="w-8 shrink-0" />
+                        ) : null}
+                        <div className={clsx("max-w-[84%] sm:max-w-[72%]", own && "items-end")}>
+                          {!own && !grouped && (
+                            <p className="mb-1 px-1 text-[11px] font-medium text-muted">
+                              {message.sender.displayName}
+                            </p>
+                          )}
+                          <div
+                            className={clsx(
+                              "message-bubble overflow-hidden rounded-2xl px-3.5 py-2.5 text-sm leading-6 shadow-sm",
+                              own
+                                ? "rounded-br-md bg-accent text-white"
+                                : "rounded-bl-md border border-line bg-surface text-ink",
+                              message.status === "failed" && "ring-2 ring-danger/50",
+                            )}
+                          >
+                            {message.content &&
+                              (message.markdown ? <Markdown>{message.content}</Markdown> : <p className="whitespace-pre-wrap">{message.content}</p>)}
+                            {message.attachments?.map((attachment) => (
+                              <AttachmentView key={attachment.id} attachment={attachment} own={own} />
+                            ))}
+                          </div>
+                          <div className={clsx("mt-1 flex items-center gap-1 px-1 text-[10px] text-muted", own && "justify-end")}>
+                            {formatTime(message.createdAt)}
+                            {own && <CheckCheck size={12} />}
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
+                  <div ref={endRef} />
+                </div>
+              )}
+            </div>
+
+            <footer className="shrink-0 border-t border-line bg-surface/90 p-3 backdrop-blur-xl sm:px-6 sm:py-4">
+              <form className="mx-auto max-w-3xl" onSubmit={sendMessage}>
+                {(attachments.length > 0 || uploading) && (
+                  <div className="mb-2 flex gap-2 overflow-x-auto">
+                    {attachments.map((attachment) => (
+                      <span
+                        key={attachment.id}
+                        className="flex max-w-64 items-center gap-2 rounded-xl border border-line bg-raised px-3 py-2 text-xs"
+                      >
+                        {attachment.mimeType.startsWith("image/") ? <ImageIcon size={15} /> : <FileIcon size={15} />}
+                        <span className="truncate">{attachment.name}</span>
+                        <button
+                          type="button"
+                          onClick={() => setAttachments((items) => items.filter((item) => item.id !== attachment.id))}
+                          aria-label={t("chat.removeAttachment")}
+                        >
+                          <X size={14} />
+                        </button>
+                      </span>
+                    ))}
+                    {uploading && (
+                      <span className="flex items-center gap-2 rounded-xl border border-line bg-raised px-3 py-2 text-xs text-muted">
+                        <Spinner /> {uploading}
+                      </span>
+                    )}
+                  </div>
+                )}
+                <div className="rounded-2xl border border-line bg-raised p-2 shadow-sm transition focus-within:border-accent/40 focus-within:ring-4 focus-within:ring-accent/10">
+                  <textarea
+                    className="max-h-40 min-h-10 w-full resize-none bg-transparent px-2 py-1.5 text-sm leading-6 outline-none placeholder:text-muted/70"
+                    placeholder={t("chat.composer")}
+                    value={text}
+                    rows={1}
+                    onChange={(event) => setText(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && !event.shiftKey) {
+                        event.preventDefault();
+                        event.currentTarget.form?.requestSubmit();
+                      }
+                    }}
+                  />
+                  <div className="flex items-center gap-1">
+                    <input ref={fileInput} className="hidden" type="file" onChange={upload} />
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="h-8 w-8"
+                      onClick={() => fileInput.current?.click()}
+                      aria-label={t("chat.attach")}
+                    >
+                      <Paperclip size={17} />
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className={clsx("h-8 w-8", recording && "animate-pulse bg-danger/10 text-danger")}
+                      onClick={() => void toggleRecording()}
+                      aria-label={recording ? t("chat.stopRecording") : t("chat.recordVoice")}
+                    >
+                      {recording ? <MicOff size={17} /> : <Mic size={17} />}
+                    </Button>
+                    <button
+                      type="button"
+                      className={clsx(
+                        "ml-1 flex h-8 items-center gap-1.5 rounded-lg px-2 text-[11px] font-medium transition",
+                        markdown ? "bg-accent-soft text-accent" : "text-muted hover:bg-canvas",
+                      )}
+                      onClick={() => setMarkdown(!markdown)}
+                      aria-pressed={markdown}
+                    >
+                      <Hash size={13} /> {t("chat.markdown")}
+                    </button>
+                    <Button
+                      size="icon"
+                      className="ml-auto h-9 w-9 rounded-xl"
+                      disabled={sending || uploading !== undefined || (!text.trim() && attachments.length === 0)}
+                      aria-label={t("chat.send")}
+                    >
+                      <Send size={16} />
+                    </Button>
+                  </div>
+                </div>
+              </form>
+            </footer>
+          </>
+        )}
+        {error && (
+          <button
+            className="absolute bottom-24 left-1/2 z-20 -translate-x-1/2 rounded-xl bg-[#2d2b27] px-4 py-2 text-xs text-white shadow-float"
+            onClick={() => setError("")}
+          >
+            {error}
+          </button>
+        )}
+      </section>
+
+      <Modal title={t("chat.newGroup")} open={groupOpen} onClose={() => setGroupOpen(false)}>
+        <form className="grid gap-4" onSubmit={createGroup}>
+          <TextField
+            label={t("chat.groupName")}
+            value={groupName}
+            onChange={(event) => setGroupName(event.target.value)}
+            maxLength={80}
+            autoFocus
+            required
+          />
+          <fieldset>
+            <legend className="mb-2 text-sm font-medium">{t("chat.chooseMembers")}</legend>
+            <div className="scrollbar max-h-64 overflow-y-auto rounded-2xl border border-line">
+              {groupContactsLoading ? (
+                <div className="grid h-28 place-items-center text-muted"><Spinner /></div>
+              ) : groupContacts.length === 0 ? (
+                <p className="p-5 text-center text-sm leading-6 text-muted">{t("chat.noContacts")}</p>
+              ) : (
+                groupContacts.map((contact) => (
+                  <label
+                    key={contact.id}
+                    className="flex cursor-pointer items-center gap-3 border-b border-line px-3 py-2.5 last:border-0 hover:bg-canvas"
+                  >
+                    <input
+                      type="checkbox"
+                      className="h-4 w-4 accent-accent"
+                      checked={groupMemberIds.includes(contact.id)}
+                      onChange={(event) =>
+                        setGroupMemberIds((items) =>
+                          event.target.checked
+                            ? [...items, contact.id]
+                            : items.filter((id) => id !== contact.id),
+                        )
+                      }
+                    />
+                    <Avatar user={contact} size="sm" />
+                    <span className="min-w-0">
+                      <span className="block truncate text-sm font-medium">{contact.displayName}</span>
+                      <span className="block truncate text-xs text-muted">@{contact.username}</span>
+                    </span>
+                  </label>
+                ))
+              )}
+            </div>
+          </fieldset>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button type="button" variant="ghost" onClick={() => setGroupOpen(false)}>
+              {t("common.cancel")}
+            </Button>
+            <Button disabled={groupBusy || groupContactsLoading || groupMemberIds.length === 0}>
+              {groupBusy && <Spinner />}
+              {t("chat.createGroup")}
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal title={t("chat.conversationInfo")} open={detailsOpen} onClose={() => setDetailsOpen(false)}>
+        {selected && (
+          <div className="grid gap-5">
+            <div className="flex items-center gap-4 rounded-2xl bg-canvas p-4">
+              <Avatar name={selected.name} size="lg" />
+              <div className="min-w-0">
+                <h3 className="truncate font-semibold">{selected.name}</h3>
+                <p className="mt-1 text-xs text-muted">
+                  {t("chat.conversationType")}:{" "}
+                  {selected.type === "group"
+                    ? t("chat.groupConversation")
+                    : t("chat.directConversation")}
+                </p>
+              </div>
+            </div>
+            <section>
+              <h3 className="mb-2 text-sm font-semibold">{t("chat.participants")}</h3>
+              {selected.participants?.length ? (
+                <div className="scrollbar max-h-64 overflow-y-auto rounded-2xl border border-line">
+                  {selected.participants.map((participant) => (
+                    <div
+                      key={participant.id}
+                      className="flex items-center gap-3 border-b border-line px-3 py-2.5 last:border-0"
+                    >
+                      <Avatar user={participant} size="sm" online={participant.presence === "online"} />
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-medium">{participant.displayName}</p>
+                        <p className="truncate text-xs text-muted">@{participant.username}</p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="rounded-2xl bg-canvas p-4 text-center text-sm text-muted">
+                  {t("chat.noParticipantData")}
+                </p>
+              )}
+            </section>
+          </div>
+        )}
+      </Modal>
+    </div>
+  );
+}
+
+function AttachmentView({ attachment, own }: { attachment: Attachment; own: boolean }) {
+  const { t } = useTranslation();
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [preview, setPreview] = useState("");
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const isMarkdown =
+    attachment.mimeType.includes("markdown") ||
+    attachment.mimeType === "text/plain" ||
+    /\.md(?:own)?$/i.test(attachment.name);
+
+  const togglePreview = async () => {
+    if (previewOpen) {
+      setPreviewOpen(false);
+      return;
+    }
+    setPreviewOpen(true);
+    if (preview) return;
+    setPreviewLoading(true);
+    try {
+      const response = await fetch(attachment.url, { credentials: "include" });
+      if (!response.ok) throw new Error(`Preview failed (${response.status})`);
+      setPreview(await response.text());
+    } catch (reason) {
+      setPreview(reason instanceof Error ? reason.message : t("chat.previewUnavailable"));
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  if (attachment.mimeType.startsWith("image/")) {
+    return (
+      <a href={attachment.url} target="_blank" rel="noreferrer">
+        <img
+          src={attachment.thumbnailUrl || attachment.url}
+          alt={attachment.name}
+          className="mt-2 max-h-72 rounded-xl object-cover"
+          loading="lazy"
+        />
+      </a>
+    );
+  }
+  if (attachment.mimeType.startsWith("audio/")) {
+    return <audio className="mt-2 max-w-full" src={attachment.url} controls preload="metadata" />;
+  }
+  return (
+    <div
+      className={clsx(
+        "mt-2 overflow-hidden rounded-xl",
+        own ? "bg-white/10" : "bg-canvas",
+      )}
+    >
+      <div className="flex items-center gap-3 p-2.5">
+        <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-accent-soft text-accent">
+          <FileIcon size={18} />
+        </span>
+        <a className="min-w-0 flex-1" href={attachment.url} target="_blank" rel="noreferrer">
+          <span className="block truncate font-medium">{attachment.name}</span>
+          <span className={clsx("block text-[11px]", own ? "text-white/65" : "text-muted")}>
+            {formatSize(attachment.size)}
+          </span>
+        </a>
+        {isMarkdown && (
+          <button
+            type="button"
+            className="grid h-8 w-8 shrink-0 place-items-center rounded-lg hover:bg-black/10"
+            onClick={() => void togglePreview()}
+            aria-label={t("chat.togglePreview")}
+            aria-expanded={previewOpen}
+          >
+            <ChevronDown className={clsx("transition", previewOpen && "rotate-180")} size={16} />
+          </button>
+        )}
+      </div>
+      {previewOpen && (
+        <div className={clsx("max-h-80 overflow-auto border-t p-3", own ? "border-white/10" : "border-line")}>
+          {previewLoading ? <Spinner /> : <Markdown>{preview}</Markdown>}
+        </div>
+      )}
+    </div>
+  );
+}
