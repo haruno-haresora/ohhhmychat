@@ -6,6 +6,7 @@ export interface PublicUser {
   displayName: string;
   bio: string;
   role: Role;
+  avatarUrl?: string;
   createdAt: string;
 }
 

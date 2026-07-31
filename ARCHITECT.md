@@ -267,11 +267,14 @@ messages
 - 首用户按事务内用户计数成为 `root`；角色修改接口阻止移除最后一个 `root`。
 - `friendships(user_a, user_b)` 使用排序 UUID 作为复合主键。
 - `direct_pairs.pair_key` 保证同一好友对只有一个私聊。
+- 接受好友申请时，好友关系与唯一私聊在同一事务中创建；重复接受返回已有结果。
+- `conversation_members.member_role` 保存 `owner/admin/member`，迁移会将既有群创建者回填为 `owner`。
+- `users.avatar_hash` 引用内容寻址附件，头像读取需要有效登录态。
 - `messages` 是统一表，索引为 `(conversation_uuid, created_at DESC, uuid DESC)`。
 - `attachments.hash` 是每 workspace 的附件元数据主键；物理 Blob 位于实例级共享目录。
 - `attachment_uploaders(hash, user_uuid)` 记录所有上传过同一内容的用户，解决 `attachments.created_by` 只能记录首位上传者的问题，并用于附件再次引用与下载授权。
 
-0.1.0 尚无用户状态、设备实体、重置申请、会话事件、已读游标、群内角色、审计表和快照引用表。后文 schema 是目标模型，实施时必须通过迁移演进，不能当作当前数据库事实。
+当前尚无用户状态、设备实体、重置申请、会话事件、已读游标、群主转让/成员退出、审计表和快照引用表。后文 schema 是目标模型，实施时必须通过迁移演进，不能当作当前数据库事实。
 
 ### 7.1 标识、时间和删除
 
@@ -560,9 +563,10 @@ snapshot: creating -> verifying -> ready
 | 0.1.0 路径 | 作用 |
 | --- | --- |
 | `/api/auth/register`, `/api/auth/login`, `/api/auth/logout`, `/api/auth/me` | 账户与 session |
-| `/api/users/me`, `/api/users/search` | 资料和用户名/UUID 精确查找 |
+| `/api/users/me`, `/api/users/me/avatar`, `/api/users/:id/avatar`, `/api/users/search` | 资料、头像和用户名/UUID 精确查找 |
 | `/api/contacts`, `/api/contacts/requests/*` | 联系人和好友申请 |
 | `/api/conversations`, `/api/conversations/direct`, `/api/conversations/groups` | 会话、好友限定私聊/普通用户好友限定群聊 |
+| `/api/conversations/:id/members/:userId/role` | 群主任免群管理员 |
 | `/api/conversations/:id/messages` | 历史和发送 |
 | `/api/files`, `/api/files/:hash` | 单文件上传和鉴权下载 |
 | `/api/admin/stats`, `/api/admin/users/*`, `/api/admin/groups` | Dashboard、角色、直接临时密码重置、管理建群 |

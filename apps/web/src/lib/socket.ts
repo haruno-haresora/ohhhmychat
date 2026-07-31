@@ -8,6 +8,7 @@ export class ChatSocket {
   private retryTimer?: number;
   private attempts = 0;
   private closedByUser = false;
+  private connected = false;
   private listeners = new Set<Listener>();
   private stateListeners = new Set<StateListener>();
 
@@ -21,6 +22,7 @@ export class ChatSocket {
     this.socket = new WebSocket(url);
     this.socket.addEventListener("open", () => {
       this.attempts = 0;
+      this.connected = true;
       this.notifyState(true);
     });
     this.socket.addEventListener("message", (message) => {
@@ -33,6 +35,7 @@ export class ChatSocket {
       }
     });
     this.socket.addEventListener("close", () => {
+      this.connected = false;
       this.notifyState(false);
       if (!this.closedByUser) this.scheduleRetry();
     });
@@ -42,6 +45,8 @@ export class ChatSocket {
   close() {
     this.closedByUser = true;
     if (this.retryTimer) window.clearTimeout(this.retryTimer);
+    this.connected = false;
+    this.notifyState(false);
     this.socket?.close();
   }
 
@@ -52,6 +57,7 @@ export class ChatSocket {
 
   subscribeState(listener: StateListener) {
     this.stateListeners.add(listener);
+    listener(this.connected);
     return () => this.stateListeners.delete(listener);
   }
 
@@ -60,6 +66,7 @@ export class ChatSocket {
   }
 
   private scheduleRetry() {
+    if (this.retryTimer) window.clearTimeout(this.retryTimer);
     const delay = Math.min(30_000, 1_000 * 2 ** this.attempts) + Math.random() * 500;
     this.attempts += 1;
     this.retryTimer = window.setTimeout(() => this.connect(), delay);

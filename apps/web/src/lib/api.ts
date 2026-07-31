@@ -65,6 +65,9 @@ export function normalizeUser(value: unknown): User {
     role: (user.role ?? "user") as Role,
     avatarUrl: user.avatarUrl ? String(user.avatarUrl) : undefined,
     presence: user.presence as User["presence"],
+    membershipRole: ["owner", "admin", "member"].includes(String(user.membershipRole))
+      ? user.membershipRole as User["membershipRole"]
+      : undefined,
   };
 }
 
@@ -128,6 +131,7 @@ function normalizeConversation(value: unknown): Conversation {
         ? members.map((member) => member.displayName).join(" & ")
         : "Conversation"),
     type: kind === "group" ? "group" : "direct",
+    ownerId: conversation.createdBy ? String(conversation.createdBy) : undefined,
     participants: members,
     lastMessage: typeof conversation.lastMessage === "string"
       ? conversation.lastMessage
@@ -197,6 +201,11 @@ export const api = {
       });
       return normalizeConversation({ ...value, kind: "group" });
     },
+    setMemberRole: (conversationId: string, userId: string, role: "admin" | "member") =>
+      request<{ conversationUuid: string; userUuid: string; role: "admin" | "member" }>(
+        `/conversations/${encodeURIComponent(conversationId)}/members/${encodeURIComponent(userId)}/role`,
+        { method: "PATCH", body: JSON.stringify({ role }) },
+      ),
     send: async (id: string, content: string, markdown: boolean, attachments: Attachment[]) => {
       // The current server stores one deduplicated attachment per message. Extra queued
       // files are sent as their own messages by future batch-capable server versions.
@@ -247,11 +256,13 @@ export const api = {
       return normalizeContactRequest({ ...value, direction: "outgoing", to: { uuid: identifier, username: identifier } });
     },
     answer: async (id: string, action: "accept" | "decline") => {
-      const value = await request<Raw>(`/contacts/requests/${encodeURIComponent(id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ action: action === "decline" ? "reject" : "accept" }),
-      });
-      return normalizeContactRequest(value);
+      return request<{ uuid: string; status: string; conversationUuid?: string }>(
+        `/contacts/requests/${encodeURIComponent(id)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ action: action === "decline" ? "reject" : "accept" }),
+        },
+      );
     },
     remove: (id: string) =>
       request<void>(`/contacts/${encodeURIComponent(id)}`, { method: "DELETE" }),
@@ -264,6 +275,16 @@ export const api = {
       });
       return normalizeUser(value.user);
     },
+    uploadAvatar: async (file: File) => {
+      const formData = new FormData();
+      formData.set("file", file);
+      const value = await request<{ user: unknown }>("/users/me/avatar", {
+        method: "POST",
+        body: formData,
+      });
+      return normalizeUser(value.user);
+    },
+    removeAvatar: () => request<void>("/users/me/avatar", { method: "DELETE" }),
   },
   admin: {
     stats: async () => {

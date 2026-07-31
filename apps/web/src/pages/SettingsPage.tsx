@@ -1,5 +1,5 @@
-import { useState, type FormEvent, type ReactNode } from "react";
-import { Check, Copy, Languages, LogOut, Monitor, Moon, Palette, Sun, Type, UserRound } from "lucide-react";
+import { useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
+import { Camera, Check, Copy, Languages, LogOut, Monitor, Moon, Palette, Sun, Trash2, Type, UserRound } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import clsx from "clsx";
 import type { FontPreference, Locale, ThemePreference, User } from "../types";
@@ -34,6 +34,8 @@ export function SettingsPage({
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState("");
   const [copied, setCopied] = useState(false);
+  const [avatarSaving, setAvatarSaving] = useState(false);
+  const avatarInput = useRef<HTMLInputElement>(null);
 
   const saveProfile = async (event: FormEvent) => {
     event.preventDefault();
@@ -64,6 +66,35 @@ export function SettingsPage({
     window.setTimeout(() => setCopied(false), 1600);
   };
 
+  const updateAvatar = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setAvatarSaving(true);
+    try {
+      const updated = await api.profile.uploadAvatar(file);
+      onUser(updated);
+      setNotice(t("settings.avatarSaved"));
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : t("settings.avatarSaveFailed"));
+    } finally {
+      setAvatarSaving(false);
+    }
+  };
+
+  const removeAvatar = async () => {
+    setAvatarSaving(true);
+    try {
+      await api.profile.removeAvatar();
+      onUser({ ...user, avatarUrl: undefined });
+      setNotice(t("settings.avatarRemoved"));
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : t("settings.avatarSaveFailed"));
+    } finally {
+      setAvatarSaving(false);
+    }
+  };
+
   return (
     <div className="page-scroll h-full overflow-y-auto bg-canvas">
       <div className="mx-auto max-w-4xl px-4 py-6 sm:px-8 sm:py-9">
@@ -84,9 +115,40 @@ export function SettingsPage({
             <form onSubmit={saveProfile}>
               <div className="mb-6 flex items-center gap-5 rounded-2xl bg-canvas p-4">
                 <Avatar user={{ ...user, displayName: form.displayName }} size="xl" />
-                <div>
+                <div className="min-w-0 flex-1">
                   <p className="font-semibold">{form.displayName || user.displayName}</p>
-                  <p className="mt-1 text-xs text-muted">{t("settings.avatarHint")}</p>
+                  <p className="mt-1 text-xs leading-5 text-muted">{t("settings.avatarHint")}</p>
+                  <input
+                    ref={avatarInput}
+                    className="hidden"
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    onChange={(event) => void updateAvatar(event)}
+                  />
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={avatarSaving}
+                      onClick={() => avatarInput.current?.click()}
+                    >
+                      {avatarSaving ? <Spinner /> : <Camera size={15} />}
+                      {t("settings.changeAvatar")}
+                    </Button>
+                    {user.avatarUrl && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={avatarSaving}
+                        onClick={() => void removeAvatar()}
+                      >
+                        <Trash2 size={15} />
+                        {t("settings.removeAvatar")}
+                      </Button>
+                    )}
+                  </div>
                 </div>
               </div>
               <div className="grid gap-4 sm:grid-cols-2">

@@ -100,6 +100,22 @@ const MIGRATIONS = [
     ON attachment_uploaders(user_uuid, hash);
   INSERT OR IGNORE INTO attachment_uploaders(hash, user_uuid, created_at)
     SELECT hash, created_by, created_at FROM attachments;
+  `,
+  `
+  ALTER TABLE users ADD COLUMN avatar_hash TEXT REFERENCES attachments(hash) ON DELETE SET NULL;
+  ALTER TABLE conversation_members
+    ADD COLUMN member_role TEXT NOT NULL DEFAULT 'member'
+    CHECK (member_role IN ('owner', 'admin', 'member'));
+  UPDATE conversation_members
+    SET member_role = 'owner'
+    WHERE conversation_uuid IN (
+      SELECT uuid FROM conversations WHERE kind = 'group'
+    )
+    AND user_uuid = (
+      SELECT created_by FROM conversations WHERE uuid = conversation_members.conversation_uuid
+    );
+  CREATE INDEX IF NOT EXISTS conversation_members_role_idx
+    ON conversation_members(conversation_uuid, member_role);
   `
 ];
 

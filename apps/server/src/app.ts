@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
-import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import cookie from "@fastify/cookie";
 import cors from "@fastify/cors";
 import multipart from "@fastify/multipart";
@@ -20,6 +20,9 @@ const usernameSchema = z.string().trim().min(3).max(32).regex(/^[\p{L}\p{N}_.-]+
 const passwordSchema = z.string().min(8).max(128);
 const uuidSchema = z.string().uuid();
 const roleSchema = z.enum(["root", "admin", "user"]);
+const groupMemberRoleSchema = z.enum(["admin", "member"]);
+const avatarMimeTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+const maxAvatarBytes = 5 * 1024 * 1024;
 const messageObject = z.object({
   kind: z.enum(["text", "markdown", "image", "audio", "file"]).default("text"),
   content: z.string().max(100_000).default(""),
@@ -42,13 +45,23 @@ function now() {
 }
 
 function publicUser(row: DbRow): PublicUser {
+  const userUuid = String(row.uuid);
+  const avatarHash = row.avatar_hash ? String(row.avatar_hash) : "";
   return {
-    uuid: String(row.uuid),
+    uuid: userUuid,
     username: String(row.username),
     displayName: String(row.display_name),
     bio: String(row.bio ?? ""),
     role: String(row.role) as Role,
+    ...(avatarHash ? { avatarUrl: `/api/users/${userUuid}/avatar?v=${avatarHash}` } : {}),
     createdAt: String(row.created_at)
+  };
+}
+
+function conversationMember(row: DbRow) {
+  return {
+    ...publicUser(row),
+    membershipRole: String(row.member_role ?? "member")
   };
 }
 
@@ -129,6 +142,34 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
     if (!membership) throw new AppError(404, "CONVERSATION_NOT_FOUND", "会话不存在");
   };
 
+  const createDirectConversation = (firstUserUuid: string, secondUserUuid: string, createdBy: string) => {
+    const pair = [firstUserUuid, secondUserUuid].sort();
+    const pairKey = pair.join(":");
+    const existing = manager.db.prepare(
+      "SELECT conversation_uuid FROM direct_pairs WHERE pair_key = ?"
+    ).get(pairKey) as { conversation_uuid: string } | undefined;
+    if (existing) return { uuid: existing.conversation_uuid, created: false };
+
+    const conversationUuid = randomUUID();
+    const createdAt = now();
+    manager.db.transaction(() => {
+      manager.db.prepare(`
+        INSERT INTO conversations(uuid, kind, name, created_by, created_at)
+        VALUES (?, 'direct', NULL, ?, ?)
+      `).run(conversationUuid, createdBy, createdAt);
+      const insertMember = manager.db.prepare(`
+        INSERT INTO conversation_members(conversation_uuid, user_uuid, joined_at, member_role)
+        VALUES (?, ?, ?, 'member')
+      `);
+      insertMember.run(conversationUuid, pair[0], createdAt);
+      insertMember.run(conversationUuid, pair[1], createdAt);
+      manager.db.prepare(
+        "INSERT INTO direct_pairs(pair_key, conversation_uuid) VALUES (?, ?)"
+      ).run(pairKey, conversationUuid);
+    })();
+    return { uuid: conversationUuid, created: true };
+  };
+
   const serializeMessage = (row: DbRow) => ({
     uuid: String(row.uuid),
     conversationUuid: String(row.conversation_uuid),
@@ -136,7 +177,10 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
     sender: row.username ? {
       uuid: String(row.sender_uuid),
       username: String(row.username),
-      displayName: String(row.display_name)
+      displayName: String(row.display_name),
+      ...(row.sender_avatar_hash ? {
+        avatarUrl: `/api/users/${String(row.sender_uuid)}/avatar?v=${String(row.sender_avatar_hash)}`
+      } : {})
     } : undefined,
     kind: String(row.kind),
     content: String(row.content),
@@ -151,17 +195,21 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
     createdAt: String(row.created_at)
   });
 
-  const broadcastMessage = (message: ReturnType<typeof serializeMessage>) => {
-    const members = manager.db.prepare(
-      "SELECT user_uuid FROM conversation_members WHERE conversation_uuid = ?"
-    ).all(message.conversationUuid) as Array<{ user_uuid: string }>;
-    const recipients = new Set(members.map((member) => member.user_uuid));
-    const payload = JSON.stringify({ type: "message.created", data: message });
+  const broadcastToUsers = (userUuids: Iterable<string>, type: string, data: unknown) => {
+    const recipients = new Set(userUuids);
+    const payload = JSON.stringify({ type, data });
     for (const client of clients) {
       if (recipients.has(client.userUuid) && client.socket.readyState === client.socket.OPEN) {
         client.socket.send(payload);
       }
     }
+  };
+
+  const broadcastMessage = (message: ReturnType<typeof serializeMessage>) => {
+    const members = manager.db.prepare(
+      "SELECT user_uuid FROM conversation_members WHERE conversation_uuid = ?"
+    ).all(message.conversationUuid) as Array<{ user_uuid: string }>;
+    broadcastToUsers(members.map((member) => member.user_uuid), "message.created", message);
   };
 
   const createMessage = (conversationUuid: string, senderUuid: string, input: z.infer<typeof messageSchema>) => {
@@ -188,7 +236,7 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(messageUuid, conversationUuid, senderUuid, input.kind, input.content, input.attachmentHash ?? null, createdAt);
     const row = manager.db.prepare(`
-      SELECT m.*, u.username, u.display_name,
+      SELECT m.*, u.username, u.display_name, u.avatar_hash AS sender_avatar_hash,
              a.filename AS attachment_filename, a.mime_type AS attachment_mime_type,
              a.size AS attachment_size
       FROM messages m JOIN users u ON u.uuid = m.sender_uuid
@@ -298,6 +346,79 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
     return { data: { user: publicUser(updated) } };
   });
 
+  app.post("/api/users/me/avatar", async (request, reply) => {
+    const auth = authenticate(request);
+    const part = await request.file();
+    if (!part) throw new AppError(400, "AVATAR_REQUIRED", "请选择头像图片");
+    if (!avatarMimeTypes.has(part.mimetype)) {
+      part.file.resume();
+      throw new AppError(415, "INVALID_AVATAR_TYPE", "头像仅支持 JPEG、PNG、WebP 或 GIF");
+    }
+
+    const temporary = path.join(config.dataDir, `.avatar-${randomUUID()}`);
+    const digest = createHash("sha256");
+    let size = 0;
+    const sink = fs.createWriteStream(temporary, { mode: 0o600 });
+    part.file.on("data", (chunk: Buffer) => {
+      digest.update(chunk);
+      size += chunk.length;
+      if (size > maxAvatarBytes) part.file.destroy(new AppError(413, "AVATAR_TOO_LARGE", "头像不能超过 5 MB"));
+    });
+    try {
+      await pipeline(part.file, sink);
+      if (part.file.truncated || size > maxAvatarBytes) {
+        throw new AppError(413, "AVATAR_TOO_LARGE", "头像不能超过 5 MB");
+      }
+      const sha256 = digest.digest("hex");
+      const destination = path.join(manager.blobsDir, sha256);
+      if (fs.existsSync(destination)) fs.unlinkSync(temporary);
+      else fs.renameSync(temporary, destination);
+      const createdAt = now();
+      manager.db.transaction(() => {
+        manager.db.prepare(`
+          INSERT OR IGNORE INTO attachments(hash, filename, mime_type, size, created_by, created_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(sha256, part.filename || "avatar", part.mimetype, size, auth.user.uuid, createdAt);
+        manager.db.prepare(`
+          INSERT OR IGNORE INTO attachment_uploaders(hash, user_uuid, created_at) VALUES (?, ?, ?)
+        `).run(sha256, auth.user.uuid, createdAt);
+        manager.db.prepare("UPDATE users SET avatar_hash = ?, updated_at = ? WHERE uuid = ?")
+          .run(sha256, createdAt, auth.user.uuid);
+      })();
+      const updated = manager.db.prepare("SELECT * FROM users WHERE uuid = ?").get(auth.user.uuid) as DbRow;
+      return reply.code(201).send({ data: { user: publicUser(updated) } });
+    } catch (error) {
+      if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
+      throw error;
+    }
+  });
+
+  app.delete("/api/users/me/avatar", async (request, reply) => {
+    const auth = authenticate(request);
+    manager.db.prepare("UPDATE users SET avatar_hash = NULL, updated_at = ? WHERE uuid = ?")
+      .run(now(), auth.user.uuid);
+    return reply.code(204).send();
+  });
+
+  app.get("/api/users/:id/avatar", async (request, reply) => {
+    authenticate(request);
+    const { id } = z.object({ id: uuidSchema }).parse(request.params);
+    const avatar = manager.db.prepare(`
+      SELECT a.* FROM users u
+      JOIN attachments a ON a.hash = u.avatar_hash
+      WHERE u.uuid = ?
+    `).get(id) as DbRow | undefined;
+    if (!avatar) throw new AppError(404, "AVATAR_NOT_FOUND", "头像不存在");
+    const filename = path.join(manager.blobsDir, String(avatar.hash));
+    if (!fs.existsSync(filename)) throw new AppError(404, "AVATAR_NOT_FOUND", "头像不存在");
+    reply.header("Content-Type", String(avatar.mime_type));
+    reply.header("Content-Length", String(avatar.size));
+    reply.header("Content-Disposition", "inline");
+    reply.header("Cache-Control", "private, max-age=31536000, immutable");
+    reply.header("X-Content-Type-Options", "nosniff");
+    return reply.send(fs.createReadStream(filename));
+  });
+
   app.get("/api/users/search", async (request) => {
     const auth = authenticate(request);
     const { q } = z.object({ q: z.string().trim().min(1).max(64) }).parse(request.query);
@@ -321,7 +442,11 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
     const auth = authenticate(request);
     const rows = manager.db.prepare(`
       SELECT r.*, fu.username AS from_username, fu.display_name AS from_display_name,
-             tu.username AS to_username, tu.display_name AS to_display_name
+             fu.avatar_hash AS from_avatar_hash, fu.bio AS from_bio,
+             fu.role AS from_role, fu.created_at AS from_created_at,
+             tu.username AS to_username, tu.display_name AS to_display_name,
+             tu.avatar_hash AS to_avatar_hash, tu.bio AS to_bio,
+             tu.role AS to_role, tu.created_at AS to_created_at
       FROM friend_requests r
       JOIN users fu ON fu.uuid = r.from_user JOIN users tu ON tu.uuid = r.to_user
       WHERE (r.from_user = ? OR r.to_user = ?) AND r.status = 'pending'
@@ -332,8 +457,16 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
         requests: rows.map((row) => ({
           uuid: row.uuid, status: row.status, createdAt: row.created_at,
           direction: row.from_user === auth.user.uuid ? "outgoing" : "incoming",
-          from: { uuid: row.from_user, username: row.from_username, displayName: row.from_display_name },
-          to: { uuid: row.to_user, username: row.to_username, displayName: row.to_display_name }
+          from: publicUser({
+            uuid: row.from_user, username: row.from_username, display_name: row.from_display_name,
+            avatar_hash: row.from_avatar_hash, bio: row.from_bio,
+            role: row.from_role, created_at: row.from_created_at
+          }),
+          to: publicUser({
+            uuid: row.to_user, username: row.to_username, display_name: row.to_display_name,
+            avatar_hash: row.to_avatar_hash, bio: row.to_bio,
+            role: row.to_role, created_at: row.to_created_at
+          })
         }))
       }
     };
@@ -370,28 +503,53 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
 
   const respondFriendRequest = (requestUuid: string, userUuid: string, action: "accept" | "reject") => {
     const row = manager.db.prepare(`
-      SELECT * FROM friend_requests WHERE uuid = ? AND to_user = ? AND status = 'pending'
+      SELECT * FROM friend_requests WHERE uuid = ? AND to_user = ?
     `).get(requestUuid, userUuid) as DbRow | undefined;
     if (!row) throw new AppError(404, "REQUEST_NOT_FOUND", "好友申请不存在");
+    const targetStatus = action === "accept" ? "accepted" : "rejected";
+    if (row.status !== "pending") {
+      if (row.status !== targetStatus) {
+        throw new AppError(409, "REQUEST_ALREADY_RESPONDED", "好友申请已经处理");
+      }
+      const pairKey = [String(row.from_user), String(row.to_user)].sort().join(":");
+      const direct = manager.db.prepare(
+        "SELECT conversation_uuid FROM direct_pairs WHERE pair_key = ?"
+      ).get(pairKey) as { conversation_uuid: string } | undefined;
+      return { status: targetStatus, conversationUuid: direct?.conversation_uuid ?? null };
+    }
+    let conversationUuid: string | null = null;
     manager.db.transaction(() => {
       manager.db.prepare(`
-        UPDATE friend_requests SET status = ?, responded_at = ? WHERE uuid = ?
-      `).run(action === "accept" ? "accepted" : "rejected", now(), requestUuid);
+        UPDATE friend_requests SET status = ?, responded_at = ?
+        WHERE uuid = ? AND status = 'pending'
+      `).run(targetStatus, now(), requestUuid);
       if (action === "accept") {
-        const [userA, userB] = [String(row.from_user), String(row.to_user)].sort();
+        const fromUser = String(row.from_user);
+        const toUser = String(row.to_user);
+        const userA = fromUser < toUser ? fromUser : toUser;
+        const userB = fromUser < toUser ? toUser : fromUser;
         manager.db.prepare(`
           INSERT OR IGNORE INTO friendships(user_a, user_b, created_at) VALUES (?, ?, ?)
         `).run(userA, userB, now());
+        conversationUuid = createDirectConversation(userA, userB, userUuid).uuid;
       }
     })();
+    if (action === "accept" && conversationUuid) {
+      broadcastToUsers(
+        [String(row.from_user), String(row.to_user)],
+        "conversation.updated",
+        { conversationUuid },
+      );
+    }
+    return { status: targetStatus, conversationUuid };
   };
 
   for (const action of ["accept", "reject"] as const) {
     app.post(`/api/contacts/requests/:id/${action}`, async (request) => {
       const auth = authenticate(request);
       const { id } = z.object({ id: uuidSchema }).parse(request.params);
-      respondFriendRequest(id, auth.user.uuid, action);
-      return { data: { uuid: id, status: action === "accept" ? "accepted" : "rejected" } };
+      const result = respondFriendRequest(id, auth.user.uuid, action);
+      return { data: { uuid: id, ...result } };
     });
   }
 
@@ -399,8 +557,8 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
     const auth = authenticate(request);
     const { id } = z.object({ id: uuidSchema }).parse(request.params);
     const { action } = z.object({ action: z.enum(["accept", "reject"]) }).parse(request.body);
-    respondFriendRequest(id, auth.user.uuid, action);
-    return { data: { uuid: id, status: action === "accept" ? "accepted" : "rejected" } };
+    const result = respondFriendRequest(id, auth.user.uuid, action);
+    return { data: { uuid: id, ...result } };
   });
 
   app.delete("/api/contacts/:id", async (request, reply) => {
@@ -422,7 +580,7 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
       WHERE cm.user_uuid = ? ORDER BY COALESCE(last_message_at, c.created_at) DESC
     `).all(auth.user.uuid) as DbRow[];
     const memberStatement = manager.db.prepare(`
-      SELECT u.* FROM conversation_members cm JOIN users u ON u.uuid = cm.user_uuid
+      SELECT u.*, cm.member_role FROM conversation_members cm JOIN users u ON u.uuid = cm.user_uuid
       WHERE cm.conversation_uuid = ? ORDER BY u.display_name COLLATE NOCASE
     `);
     return {
@@ -431,11 +589,12 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
           uuid: conversation.uuid,
           kind: conversation.kind,
           name: conversation.name,
+          createdBy: conversation.created_by,
           createdAt: conversation.created_at,
           lastMessage: conversation.last_message_at ? {
             content: conversation.last_content, createdAt: conversation.last_message_at
           } : null,
-          members: (memberStatement.all(conversation.uuid) as DbRow[]).map(publicUser)
+          members: (memberStatement.all(conversation.uuid) as DbRow[]).map(conversationMember)
         }))
       }
     };
@@ -450,28 +609,17 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
       "SELECT * FROM users WHERE uuid = ? OR username = ? COLLATE NOCASE LIMIT 1"
     ).get(identifier, identifier) as DbRow | undefined;
     if (!target || target.uuid === auth.user.uuid) throw new AppError(404, "USER_NOT_FOUND", "未找到用户");
-    const pair = [auth.user.uuid, String(target.uuid)].sort();
+    const targetUuid = String(target.uuid);
+    const pair: [string, string] = auth.user.uuid < targetUuid
+      ? [auth.user.uuid, targetUuid]
+      : [targetUuid, auth.user.uuid];
     const friendship = manager.db.prepare(
       "SELECT 1 FROM friendships WHERE user_a = ? AND user_b = ?"
     ).get(pair[0], pair[1]);
     if (!friendship) throw new AppError(403, "NOT_FRIENDS", "只能与好友创建私聊");
-    const pairKey = pair.join(":");
-    const existing = manager.db.prepare("SELECT conversation_uuid FROM direct_pairs WHERE pair_key = ?").get(pairKey) as { conversation_uuid: string } | undefined;
-    if (existing) return { data: { uuid: existing.conversation_uuid, created: false } };
-    const conversationUuid = randomUUID();
-    const createdAt = now();
-    manager.db.transaction(() => {
-      manager.db.prepare(`
-        INSERT INTO conversations(uuid, kind, name, created_by, created_at) VALUES (?, 'direct', NULL, ?, ?)
-      `).run(conversationUuid, auth.user.uuid, createdAt);
-      const insertMember = manager.db.prepare(`
-        INSERT INTO conversation_members(conversation_uuid, user_uuid, joined_at) VALUES (?, ?, ?)
-      `);
-      insertMember.run(conversationUuid, pair[0], createdAt);
-      insertMember.run(conversationUuid, pair[1], createdAt);
-      manager.db.prepare("INSERT INTO direct_pairs(pair_key, conversation_uuid) VALUES (?, ?)").run(pairKey, conversationUuid);
-    })();
-    return reply.code(201).send({ data: { uuid: conversationUuid, created: true } });
+    const direct = createDirectConversation(pair[0], pair[1], auth.user.uuid);
+    if (!direct.created) return { data: direct };
+    return reply.code(201).send({ data: direct });
   });
 
   app.post("/api/conversations/groups", async (request, reply) => {
@@ -500,11 +648,50 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
         INSERT INTO conversations(uuid, kind, name, created_by, created_at) VALUES (?, 'group', ?, ?, ?)
       `).run(conversationUuid, body.name, auth.user.uuid, createdAt);
       const insert = manager.db.prepare(`
-        INSERT INTO conversation_members(conversation_uuid, user_uuid, joined_at) VALUES (?, ?, ?)
+        INSERT INTO conversation_members(conversation_uuid, user_uuid, joined_at, member_role)
+        VALUES (?, ?, ?, ?)
       `);
-      for (const memberId of memberIds) insert.run(conversationUuid, memberId, createdAt);
+      for (const memberId of memberIds) {
+        insert.run(conversationUuid, memberId, createdAt, memberId === auth.user.uuid ? "owner" : "member");
+      }
     })();
-    return reply.code(201).send({ data: { uuid: conversationUuid, name: body.name, memberIds } });
+    broadcastToUsers(memberIds, "conversation.updated", { conversationUuid });
+    return reply.code(201).send({
+      data: { uuid: conversationUuid, name: body.name, memberIds, createdBy: auth.user.uuid }
+    });
+  });
+
+  app.patch("/api/conversations/:id/members/:userId/role", async (request) => {
+    const auth = authenticate(request);
+    const { id, userId } = z.object({ id: uuidSchema, userId: uuidSchema }).parse(request.params);
+    const { role } = z.object({ role: groupMemberRoleSchema }).parse(request.body);
+    const conversation = manager.db.prepare(
+      "SELECT * FROM conversations WHERE uuid = ? AND kind = 'group'"
+    ).get(id) as DbRow | undefined;
+    if (!conversation) throw new AppError(404, "CONVERSATION_NOT_FOUND", "群聊不存在");
+    const actor = manager.db.prepare(`
+      SELECT member_role FROM conversation_members WHERE conversation_uuid = ? AND user_uuid = ?
+    `).get(id, auth.user.uuid) as { member_role: string } | undefined;
+    if (actor?.member_role !== "owner") {
+      throw new AppError(403, "OWNER_REQUIRED", "只有群主可以设置管理员");
+    }
+    if (userId === conversation.created_by) {
+      throw new AppError(409, "OWNER_ROLE_IMMUTABLE", "不能修改群主身份");
+    }
+    const result = manager.db.prepare(`
+      UPDATE conversation_members SET member_role = ?
+      WHERE conversation_uuid = ? AND user_uuid = ?
+    `).run(role, id, userId);
+    if (!result.changes) throw new AppError(404, "MEMBER_NOT_FOUND", "群成员不存在");
+    const memberRows = manager.db.prepare(
+      "SELECT user_uuid FROM conversation_members WHERE conversation_uuid = ?"
+    ).all(id) as Array<{ user_uuid: string }>;
+    broadcastToUsers(
+      memberRows.map((member) => member.user_uuid),
+      "conversation.updated",
+      { conversationUuid: id, userUuid: userId, role },
+    );
+    return { data: { conversationUuid: id, userUuid: userId, role } };
   });
 
   app.get("/api/conversations/:id/messages", async (request) => {
@@ -516,7 +703,7 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
     }).parse(request.query);
     requireMember(id, auth.user.uuid);
     const rows = manager.db.prepare(`
-      SELECT m.*, u.username, u.display_name,
+      SELECT m.*, u.username, u.display_name, u.avatar_hash AS sender_avatar_hash,
              a.filename AS attachment_filename, a.mime_type AS attachment_mime_type,
              a.size AS attachment_size
       FROM messages m JOIN users u ON u.uuid = m.sender_uuid
@@ -700,11 +887,17 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
         INSERT INTO conversations(uuid, kind, name, created_by, created_at) VALUES (?, 'group', ?, ?, ?)
       `).run(conversationUuid, body.name, auth.user.uuid, createdAt);
       const insert = manager.db.prepare(`
-        INSERT INTO conversation_members(conversation_uuid, user_uuid, joined_at) VALUES (?, ?, ?)
+        INSERT INTO conversation_members(conversation_uuid, user_uuid, joined_at, member_role)
+        VALUES (?, ?, ?, ?)
       `);
-      for (const memberId of memberIds) insert.run(conversationUuid, memberId, createdAt);
+      for (const memberId of memberIds) {
+        insert.run(conversationUuid, memberId, createdAt, memberId === auth.user.uuid ? "owner" : "member");
+      }
     })();
-    return reply.code(201).send({ data: { uuid: conversationUuid, name: body.name, memberIds } });
+    broadcastToUsers(memberIds, "conversation.updated", { conversationUuid });
+    return reply.code(201).send({
+      data: { uuid: conversationUuid, name: body.name, memberIds, createdBy: auth.user.uuid }
+    });
   });
 
   app.get("/api/admin/workspaces", async (request) => {
@@ -743,7 +936,12 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
       let allowed = false;
       try {
         const parsedOrigin = new URL(originHeader);
-        allowed = parsedOrigin.host === request.headers.host || config.corsOrigins === true;
+        const forwardedHostHeader = request.headers["x-forwarded-host"];
+        const forwardedHost = Array.isArray(forwardedHostHeader)
+          ? forwardedHostHeader[0]
+          : forwardedHostHeader?.split(",")[0]?.trim();
+        const acceptedHosts = new Set([request.headers.host, forwardedHost].filter(Boolean));
+        allowed = acceptedHosts.has(parsedOrigin.host) || config.corsOrigins === true;
         if (!allowed && Array.isArray(config.corsOrigins)) {
           allowed = config.corsOrigins.some((candidate) => {
             try {

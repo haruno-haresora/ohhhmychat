@@ -77,8 +77,13 @@ export function ContactsPage({ onConversation }: { onConversation: (id: string) 
     setBusy(request.id);
     try {
       await api.contacts.answer(request.id, action);
-      setRequests((items) => items.filter((item) => item.id !== request.id));
-      if (action === "accept") setContacts((items) => [...items, request.user]);
+      const [contactResult, requestResult] = await Promise.all([
+        api.contacts.list(),
+        api.contacts.requests(),
+      ]);
+      setContacts(unwrapList(contactResult));
+      setRequests(unwrapList(requestResult));
+      setMessage(action === "accept" ? t("contacts.accepted") : t("contacts.declined"));
     } catch (reason) {
       setMessage(reason instanceof Error ? reason.message : t("contacts.updateFailed"));
     } finally {

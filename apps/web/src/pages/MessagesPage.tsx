@@ -10,6 +10,7 @@ import {
   ArrowLeft,
   CheckCheck,
   ChevronDown,
+  Crown,
   File as FileIcon,
   Hash,
   Image as ImageIcon,
@@ -21,6 +22,7 @@ import {
   Plus,
   Search,
   Send,
+  ShieldCheck,
   Users,
   X,
 } from "lucide-react";
@@ -42,6 +44,29 @@ function formatSize(size: number) {
   if (size < 1024) return `${size} B`;
   if (size < 1024 ** 2) return `${(size / 1024).toFixed(1)} KB`;
   return `${(size / 1024 ** 2).toFixed(1)} MB`;
+}
+
+function pendingMessageId() {
+  const randomPart =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return `pending-${randomPart}`;
+}
+
+function conversationAvatarUser(conversation: Conversation, currentUserId: string) {
+  return conversation.type === "direct"
+    ? conversation.participants?.find((participant) => participant.id !== currentUserId)
+    : undefined;
+}
+
+function nameDirectConversation(conversation: Conversation, currentUserId: string) {
+  if (conversation.type !== "direct") return conversation;
+  const peerNames = conversation.participants
+    ?.filter((participant) => participant.id !== currentUserId)
+    .map((participant) => participant.displayName)
+    .filter(Boolean);
+  return peerNames?.length ? { ...conversation, name: peerNames.join(", ") } : conversation;
 }
 
 export function MessagesPage({ currentUser }: { currentUser: User }) {
@@ -66,6 +91,7 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
   const [groupBusy, setGroupBusy] = useState(false);
   const [groupContactsLoading, setGroupContactsLoading] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [roleBusy, setRoleBusy] = useState<string>();
   const [error, setError] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -77,14 +103,9 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
     api.conversations
       .list()
       .then((result) => {
-        const items = unwrapList(result).map((conversation) => {
-          if (conversation.type !== "direct") return conversation;
-          const peerNames = conversation.participants
-            ?.filter((participant) => participant.id !== currentUser.id)
-            .map((participant) => participant.displayName)
-            .filter(Boolean);
-          return peerNames?.length ? { ...conversation, name: peerNames.join(", ") } : conversation;
-        });
+        const items = unwrapList(result).map((conversation) =>
+          nameDirectConversation(conversation, currentUser.id),
+        );
         setConversations(items);
         const requested = sessionStorage.getItem("ohhh-open-conversation");
         if (requested) sessionStorage.removeItem("ohhh-open-conversation");
@@ -124,6 +145,18 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
         ),
       );
     }
+    if (event.type === "conversation.updated") {
+      api.conversations
+        .list()
+        .then((result) =>
+          setConversations(
+            unwrapList(result).map((conversation) =>
+              nameDirectConversation(conversation, currentUser.id),
+            ),
+          ),
+        )
+        .catch(() => undefined);
+    }
   };
 
   useEffect(() => {
@@ -155,7 +188,7 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
     event.preventDefault();
     if (!selectedId || (!text.trim() && attachments.length === 0) || sending) return;
     const content = text.trim();
-    const pendingId = `pending-${crypto.randomUUID()}`;
+    const pendingId = pendingMessageId();
     const optimistic: Message = {
       id: pendingId,
       conversationId: selectedId,
@@ -178,10 +211,13 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
         optimistic.attachments ?? [],
       );
       setMessages((items) => [...items.filter((message) => message.id !== pendingId && message.id !== saved.id), saved]);
-    } catch {
+    } catch (reason) {
       setMessages((items) =>
         items.map((message) => (message.id === pendingId ? { ...message, status: "failed" } : message)),
       );
+      setText((value) => value || content);
+      setAttachments((items) => items.length ? items : (optimistic.attachments ?? []));
+      setError(reason instanceof Error ? reason.message : t("common.operationFailed"));
     } finally {
       setSending(false);
     }
@@ -266,9 +302,12 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
         ...created,
         name: created.name || groupName.trim(),
         type: "group",
+        ownerId: currentUser.id,
         participants: [
-          currentUser,
-          ...groupContacts.filter((contact) => groupMemberIds.includes(contact.id)),
+          { ...currentUser, membershipRole: "owner" },
+          ...groupContacts
+            .filter((contact) => groupMemberIds.includes(contact.id))
+            .map((contact) => ({ ...contact, membershipRole: "member" as const })),
         ],
       };
       setConversations((items) => [conversation, ...items.filter((item) => item.id !== conversation.id)]);
@@ -280,6 +319,30 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
       setError(reason instanceof Error ? reason.message : t("chat.createGroupFailed"));
     } finally {
       setGroupBusy(false);
+    }
+  };
+
+  const setMemberRole = async (participant: User, role: "admin" | "member") => {
+    if (!selected || selected.type !== "group") return;
+    setRoleBusy(participant.id);
+    try {
+      await api.conversations.setMemberRole(selected.id, participant.id, role);
+      setConversations((items) =>
+        items.map((conversation) =>
+          conversation.id === selected.id
+            ? {
+                ...conversation,
+                participants: conversation.participants?.map((member) =>
+                  member.id === participant.id ? { ...member, membershipRole: role } : member,
+                ),
+              }
+            : conversation,
+        ),
+      );
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("chat.roleUpdateFailed"));
+    } finally {
+      setRoleBusy(undefined);
     }
   };
 
@@ -335,6 +398,7 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
                 onClick={() => setSelectedId(conversation.id)}
               >
                 <Avatar
+                  user={conversationAvatarUser(conversation, currentUser.id)}
                   name={conversation.name}
                   online={conversation.participants?.some((person) => person.presence === "online")}
                 />
@@ -384,7 +448,7 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
               >
                 <ArrowLeft size={19} />
               </Button>
-              <Avatar name={selected.name} />
+              <Avatar user={conversationAvatarUser(selected, currentUser.id)} name={selected.name} />
               <div className="min-w-0 flex-1">
                 <h2 className="truncate text-sm font-semibold">{selected.name}</h2>
                 <p className="mt-0.5 flex items-center gap-1.5 text-xs text-muted">
@@ -632,7 +696,11 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
         {selected && (
           <div className="grid gap-5">
             <div className="flex items-center gap-4 rounded-2xl bg-canvas p-4">
-              <Avatar name={selected.name} size="lg" />
+              <Avatar
+                user={conversationAvatarUser(selected, currentUser.id)}
+                name={selected.name}
+                size="lg"
+              />
               <div className="min-w-0">
                 <h3 className="truncate font-semibold">{selected.name}</h3>
                 <p className="mt-1 text-xs text-muted">
@@ -653,10 +721,43 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
                       className="flex items-center gap-3 border-b border-line px-3 py-2.5 last:border-0"
                     >
                       <Avatar user={participant} size="sm" online={participant.presence === "online"} />
-                      <div className="min-w-0">
+                      <div className="min-w-0 flex-1">
                         <p className="truncate text-sm font-medium">{participant.displayName}</p>
-                        <p className="truncate text-xs text-muted">@{participant.username}</p>
+                        <p className="flex items-center gap-1 truncate text-xs text-muted">
+                          @{participant.username}
+                          {participant.membershipRole === "owner" && (
+                            <span className="ml-1 inline-flex items-center gap-1 rounded-full bg-[#d3a154]/15 px-2 py-0.5 text-[#98702f]">
+                              <Crown size={11} /> {t("chat.groupOwner")}
+                            </span>
+                          )}
+                          {participant.membershipRole === "admin" && (
+                            <span className="ml-1 inline-flex items-center gap-1 rounded-full bg-accent-soft px-2 py-0.5 text-accent">
+                              <ShieldCheck size={11} /> {t("chat.groupAdmin")}
+                            </span>
+                          )}
+                        </p>
                       </div>
+                      {selected.type === "group" &&
+                        selected.ownerId === currentUser.id &&
+                        participant.id !== currentUser.id &&
+                        participant.membershipRole !== "owner" && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={roleBusy === participant.id}
+                            onClick={() =>
+                              void setMemberRole(
+                                participant,
+                                participant.membershipRole === "admin" ? "member" : "admin",
+                              )
+                            }
+                          >
+                            {roleBusy === participant.id && <Spinner />}
+                            {participant.membershipRole === "admin"
+                              ? t("chat.removeAdmin")
+                              : t("chat.makeAdmin")}
+                          </Button>
+                        )}
                     </div>
                   ))}
                 </div>

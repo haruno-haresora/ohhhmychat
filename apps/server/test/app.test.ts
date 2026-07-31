@@ -114,6 +114,24 @@ test("two users can become friends, chat, reuse an attachment, and create a grou
     headers: deviceHeaders(userCookie)
   });
   assert.equal(acceptance.statusCode, 200);
+  const acceptedConversationUuid = acceptance.json().data.conversationUuid;
+  assert.match(acceptedConversationUuid, /^[0-9a-f-]{36}$/);
+
+  const repeatedAcceptance = await app.inject({
+    method: "POST",
+    url: `/api/contacts/requests/${friendRequestUuid}/accept`,
+    headers: deviceHeaders(userCookie)
+  });
+  assert.equal(repeatedAcceptance.statusCode, 200);
+  assert.equal(repeatedAcceptance.json().data.conversationUuid, acceptedConversationUuid);
+
+  const clearedRequests = await app.inject({
+    method: "GET",
+    url: "/api/contacts/requests",
+    headers: deviceHeaders(userCookie)
+  });
+  assert.equal(clearedRequests.statusCode, 200);
+  assert.deepEqual(clearedRequests.json().data.requests, []);
 
   const direct = await app.inject({
     method: "POST",
@@ -121,8 +139,10 @@ test("two users can become friends, chat, reuse an attachment, and create a grou
     headers: deviceHeaders(rootCookie),
     payload: { userId: userUuid }
   });
-  assert.equal(direct.statusCode, 201);
+  assert.equal(direct.statusCode, 200);
+  assert.equal(direct.json().data.created, false);
   const conversationUuid = direct.json().data.uuid;
+  assert.equal(conversationUuid, acceptedConversationUuid);
 
   const content = Buffer.from("# Shared markdown\n\nA deduplicated file.");
   const firstMultipart = multipartFile("notes.md", "text/markdown", content);
@@ -238,6 +258,63 @@ test("two users can become friends, chat, reuse an attachment, and create a grou
   });
   assert.equal(group.statusCode, 201);
   assert.deepEqual(new Set(group.json().data.memberIds), new Set([rootUuid, userUuid]));
+  assert.equal(group.json().data.createdBy, rootUuid);
+  const groupUuid = group.json().data.uuid;
+
+  const nonOwnerRoleChange = await app.inject({
+    method: "PATCH",
+    url: `/api/conversations/${groupUuid}/members/${rootUuid}/role`,
+    headers: deviceHeaders(userCookie),
+    payload: { role: "admin" }
+  });
+  assert.equal(nonOwnerRoleChange.statusCode, 403);
+
+  const promoteGroupAdmin = await app.inject({
+    method: "PATCH",
+    url: `/api/conversations/${groupUuid}/members/${userUuid}/role`,
+    headers: deviceHeaders(rootCookie),
+    payload: { role: "admin" }
+  });
+  assert.equal(promoteGroupAdmin.statusCode, 200);
+  assert.equal(promoteGroupAdmin.json().data.role, "admin");
+
+  const groupList = await app.inject({
+    method: "GET",
+    url: "/api/conversations",
+    headers: deviceHeaders(rootCookie)
+  });
+  const serializedGroup = groupList.json().data.conversations.find(
+    (conversation: { uuid: string }) => conversation.uuid === groupUuid
+  );
+  assert.equal(serializedGroup.createdBy, rootUuid);
+  assert.equal(
+    serializedGroup.members.find((member: { uuid: string }) => member.uuid === rootUuid).membershipRole,
+    "owner"
+  );
+  assert.equal(
+    serializedGroup.members.find((member: { uuid: string }) => member.uuid === userUuid).membershipRole,
+    "admin"
+  );
+
+  const avatarContent = Buffer.from("fake-png-avatar");
+  const avatarMultipart = multipartFile("avatar.png", "image/png", avatarContent);
+  const avatarUpload = await app.inject({
+    method: "POST",
+    url: "/api/users/me/avatar",
+    headers: { ...deviceHeaders(rootCookie), ...avatarMultipart.headers },
+    payload: avatarMultipart.payload
+  });
+  assert.equal(avatarUpload.statusCode, 201);
+  assert.match(avatarUpload.json().data.user.avatarUrl, new RegExp(`/api/users/${rootUuid}/avatar`));
+
+  const avatarDownload = await app.inject({
+    method: "GET",
+    url: `/api/users/${rootUuid}/avatar`,
+    headers: deviceHeaders(userCookie)
+  });
+  assert.equal(avatarDownload.statusCode, 200);
+  assert.equal(avatarDownload.headers["content-type"], "image/png");
+  assert.deepEqual(avatarDownload.rawPayload, avatarContent);
 });
 
 test("root can reset passwords and an admin cannot reset a root password", async () => {

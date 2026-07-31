@@ -12,12 +12,14 @@ export interface User {
   role: Role;
   avatarUrl?: string;
   presence?: Presence;
+  membershipRole?: "owner" | "admin" | "member";
 }
 
 export interface Conversation {
   id: string;
   name: string;
   type: "direct" | "group";
+  ownerId?: string;
   avatarUrl?: string;
   participants?: User[];
   lastMessage?: string;
@@ -91,6 +93,7 @@ export interface AuthPayload {
 
 export interface WsEvent {
   type:
+    | "ready"
     | "message.created"
     | "message.updated"
     | "presence.changed"
