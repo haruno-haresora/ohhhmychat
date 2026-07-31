@@ -206,6 +206,22 @@ export const api = {
         `/conversations/${encodeURIComponent(conversationId)}/members/${encodeURIComponent(userId)}/role`,
         { method: "PATCH", body: JSON.stringify({ role }) },
       ),
+    addMembers: async (conversationId: string, memberIds: string[]) => {
+      const value = await request<{ conversationUuid: string; members: unknown[] }>(
+        `/conversations/${encodeURIComponent(conversationId)}/members`,
+        { method: "POST", body: JSON.stringify({ memberIds }) },
+      );
+      return value.members.map(normalizeUser);
+    },
+    removeMember: (conversationId: string, userId: string) =>
+      request<void>(
+        `/conversations/${encodeURIComponent(conversationId)}/members/${encodeURIComponent(userId)}`,
+        { method: "DELETE" },
+      ),
+    dissolve: (conversationId: string) =>
+      request<void>(`/conversations/${encodeURIComponent(conversationId)}`, {
+        method: "DELETE",
+      }),
     send: async (id: string, content: string, markdown: boolean, attachments: Attachment[]) => {
       // The current server stores one deduplicated attachment per message. Extra queued
       // files are sent as their own messages by future batch-capable server versions.

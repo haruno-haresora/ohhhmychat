@@ -296,6 +296,54 @@ test("two users can become friends, chat, reuse an attachment, and create a grou
     "admin"
   );
 
+  const nonOwnerAdd = await app.inject({
+    method: "POST",
+    url: `/api/conversations/${groupUuid}/members`,
+    headers: deviceHeaders(userCookie),
+    payload: { memberIds: [outsiderUuid] }
+  });
+  assert.equal(nonOwnerAdd.statusCode, 403);
+
+  const addMember = await app.inject({
+    method: "POST",
+    url: `/api/conversations/${groupUuid}/members`,
+    headers: deviceHeaders(rootCookie),
+    payload: { memberIds: [outsiderUuid] }
+  });
+  assert.equal(addMember.statusCode, 201);
+  assert.equal(
+    addMember.json().data.members.find((member: { uuid: string }) => member.uuid === outsiderUuid).membershipRole,
+    "member"
+  );
+
+  const nonOwnerRemove = await app.inject({
+    method: "DELETE",
+    url: `/api/conversations/${groupUuid}/members/${outsiderUuid}`,
+    headers: deviceHeaders(userCookie)
+  });
+  assert.equal(nonOwnerRemove.statusCode, 403);
+
+  const removeMember = await app.inject({
+    method: "DELETE",
+    url: `/api/conversations/${groupUuid}/members/${outsiderUuid}`,
+    headers: deviceHeaders(rootCookie)
+  });
+  assert.equal(removeMember.statusCode, 204);
+
+  const removeOwner = await app.inject({
+    method: "DELETE",
+    url: `/api/conversations/${groupUuid}/members/${rootUuid}`,
+    headers: deviceHeaders(rootCookie)
+  });
+  assert.equal(removeOwner.statusCode, 409);
+
+  const nonOwnerDissolve = await app.inject({
+    method: "DELETE",
+    url: `/api/conversations/${groupUuid}`,
+    headers: deviceHeaders(userCookie)
+  });
+  assert.equal(nonOwnerDissolve.statusCode, 403);
+
   const avatarContent = Buffer.from("fake-png-avatar");
   const avatarMultipart = multipartFile("avatar.png", "image/png", avatarContent);
   const avatarUpload = await app.inject({
@@ -315,6 +363,19 @@ test("two users can become friends, chat, reuse an attachment, and create a grou
   assert.equal(avatarDownload.statusCode, 200);
   assert.equal(avatarDownload.headers["content-type"], "image/png");
   assert.deepEqual(avatarDownload.rawPayload, avatarContent);
+
+  const dissolveGroup = await app.inject({
+    method: "DELETE",
+    url: `/api/conversations/${groupUuid}`,
+    headers: deviceHeaders(rootCookie)
+  });
+  assert.equal(dissolveGroup.statusCode, 204);
+  const dissolvedHistory = await app.inject({
+    method: "GET",
+    url: `/api/conversations/${groupUuid}/messages`,
+    headers: deviceHeaders(userCookie)
+  });
+  assert.equal(dissolvedHistory.statusCode, 404);
 });
 
 test("root can reset passwords and an admin cannot reset a root password", async () => {

@@ -23,6 +23,9 @@ import {
   Search,
   Send,
   ShieldCheck,
+  Trash2,
+  UserMinus,
+  UserPlus,
   Users,
   X,
 } from "lucide-react";
@@ -93,6 +96,9 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
   const [groupContactsLoading, setGroupContactsLoading] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [roleBusy, setRoleBusy] = useState<string>();
+  const [memberPickerOpen, setMemberPickerOpen] = useState(false);
+  const [newMemberIds, setNewMemberIds] = useState<string[]>([]);
+  const [memberBusy, setMemberBusy] = useState<string>();
   const [error, setError] = useState("");
   const messagesPaneRef = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -157,6 +163,15 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
           ),
         )
         .catch(() => undefined);
+    }
+    if (event.type === "conversation.removed") {
+      const payload = event.payload as { conversationUuid?: unknown };
+      const conversationUuid = String(payload?.conversationUuid ?? "");
+      if (!conversationUuid) return;
+      setConversations((items) => items.filter((conversation) => conversation.id !== conversationUuid));
+      setSelectedId((current) => current === conversationUuid ? undefined : current);
+      setDetailsOpen(false);
+      setMemberPickerOpen(false);
     }
   };
 
@@ -351,6 +366,88 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
       setRoleBusy(undefined);
     }
   };
+
+  const openMemberPicker = async () => {
+    setDetailsOpen(false);
+    setMemberPickerOpen(true);
+    setNewMemberIds([]);
+    setGroupContactsLoading(true);
+    try {
+      const result = currentUser.role === "user"
+        ? await api.contacts.list()
+        : await api.admin.users();
+      setGroupContacts(unwrapList(result));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("chat.contactsLoadFailed"));
+    } finally {
+      setGroupContactsLoading(false);
+    }
+  };
+
+  const addGroupMembers = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!selected || !newMemberIds.length || memberBusy) return;
+    setMemberBusy("add");
+    try {
+      const members = await api.conversations.addMembers(selected.id, newMemberIds);
+      setConversations((items) =>
+        items.map((conversation) =>
+          conversation.id === selected.id ? { ...conversation, participants: members } : conversation,
+        ),
+      );
+      setNewMemberIds([]);
+      setMemberPickerOpen(false);
+      setDetailsOpen(true);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("chat.addMembersFailed"));
+    } finally {
+      setMemberBusy(undefined);
+    }
+  };
+
+  const removeGroupMember = async (participant: User) => {
+    if (!selected || !window.confirm(t("chat.removeMemberConfirm", { name: participant.displayName }))) return;
+    setMemberBusy(participant.id);
+    try {
+      await api.conversations.removeMember(selected.id, participant.id);
+      setConversations((items) =>
+        items.map((conversation) =>
+          conversation.id === selected.id
+            ? {
+                ...conversation,
+                participants: conversation.participants?.filter(
+                  (member) => member.id !== participant.id,
+                ),
+              }
+            : conversation,
+        ),
+      );
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("chat.removeMemberFailed"));
+    } finally {
+      setMemberBusy(undefined);
+    }
+  };
+
+  const dissolveGroup = async () => {
+    if (!selected || !window.confirm(t("chat.dissolveConfirm", { name: selected.name }))) return;
+    setMemberBusy("dissolve");
+    try {
+      await api.conversations.dissolve(selected.id);
+      setConversations((items) => items.filter((conversation) => conversation.id !== selected.id));
+      setSelectedId(undefined);
+      setDetailsOpen(false);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("chat.dissolveFailed"));
+    } finally {
+      setMemberBusy(undefined);
+    }
+  };
+
+  const existingParticipantIds = new Set(selected?.participants?.map((participant) => participant.id));
+  const availableGroupContacts = groupContacts.filter(
+    (contact) => !existingParticipantIds.has(contact.id),
+  );
 
   return (
     <div className="grid h-full min-h-0 md:grid-cols-[20rem_minmax(0,1fr)]">
@@ -720,7 +817,19 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
               </div>
             </div>
             <section>
-              <h3 className="mb-2 text-sm font-semibold">{t("chat.participants")}</h3>
+              <div className="mb-2 flex items-center justify-between gap-3">
+                <h3 className="text-sm font-semibold">{t("chat.participants")}</h3>
+                {selected.type === "group" && selected.ownerId === currentUser.id && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void openMemberPicker()}
+                  >
+                    <UserPlus size={14} />
+                    {t("chat.addMembers")}
+                  </Button>
+                )}
+              </div>
               {selected.participants?.length ? (
                 <div className="scrollbar max-h-64 overflow-y-auto rounded-2xl border border-line">
                   {selected.participants.map((participant) => (
@@ -749,22 +858,35 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
                         selected.ownerId === currentUser.id &&
                         participant.id !== currentUser.id &&
                         participant.membershipRole !== "owner" && (
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            disabled={roleBusy === participant.id}
-                            onClick={() =>
-                              void setMemberRole(
-                                participant,
-                                participant.membershipRole === "admin" ? "member" : "admin",
-                              )
-                            }
-                          >
-                            {roleBusy === participant.id && <Spinner />}
-                            {participant.membershipRole === "admin"
-                              ? t("chat.removeAdmin")
-                              : t("chat.makeAdmin")}
-                          </Button>
+                          <div className="flex shrink-0 items-center gap-1">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={roleBusy === participant.id || memberBusy === participant.id}
+                              onClick={() =>
+                                void setMemberRole(
+                                  participant,
+                                  participant.membershipRole === "admin" ? "member" : "admin",
+                                )
+                              }
+                            >
+                              {roleBusy === participant.id && <Spinner />}
+                              {participant.membershipRole === "admin"
+                                ? t("chat.removeAdmin")
+                                : t("chat.makeAdmin")}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="h-8 w-8 text-danger"
+                              aria-label={t("chat.removeMember")}
+                              title={t("chat.removeMember")}
+                              disabled={memberBusy === participant.id || roleBusy === participant.id}
+                              onClick={() => void removeGroupMember(participant)}
+                            >
+                              {memberBusy === participant.id ? <Spinner /> : <UserMinus size={15} />}
+                            </Button>
+                          </div>
                         )}
                     </div>
                   ))}
@@ -775,8 +897,89 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
                 </p>
               )}
             </section>
+            {selected.type === "group" && selected.ownerId === currentUser.id && (
+              <section className="border-t border-line pt-4">
+                <Button
+                  variant="danger"
+                  className="w-full"
+                  disabled={memberBusy === "dissolve"}
+                  onClick={() => void dissolveGroup()}
+                >
+                  {memberBusy === "dissolve" ? <Spinner /> : <Trash2 size={16} />}
+                  {t("chat.dissolveGroup")}
+                </Button>
+              </section>
+            )}
           </div>
         )}
+      </Modal>
+
+      <Modal
+        title={t("chat.addMembers")}
+        open={memberPickerOpen}
+        onClose={() => {
+          setMemberPickerOpen(false);
+          setDetailsOpen(true);
+        }}
+      >
+        <form className="grid gap-4" onSubmit={addGroupMembers}>
+          <div className="scrollbar max-h-72 overflow-y-auto rounded-2xl border border-line">
+            {groupContactsLoading ? (
+              <div className="grid h-28 place-items-center text-muted"><Spinner /></div>
+            ) : availableGroupContacts.length === 0 ? (
+              <p className="p-5 text-center text-sm leading-6 text-muted">
+                {t("chat.noMembersToAdd")}
+              </p>
+            ) : (
+              availableGroupContacts.map((contact) => (
+                <label
+                  key={contact.id}
+                  className="flex cursor-pointer items-center gap-3 border-b border-line px-3 py-2.5 last:border-0 hover:bg-canvas"
+                >
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 accent-accent"
+                    checked={newMemberIds.includes(contact.id)}
+                    onChange={(event) =>
+                      setNewMemberIds((items) =>
+                        event.target.checked
+                          ? [...items, contact.id]
+                          : items.filter((id) => id !== contact.id),
+                      )
+                    }
+                  />
+                  <Avatar user={contact} size="sm" />
+                  <span className="min-w-0">
+                    <span className="block truncate text-sm font-medium">{contact.displayName}</span>
+                    <span className="block truncate text-xs text-muted">@{contact.username}</span>
+                  </span>
+                </label>
+              ))
+            )}
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => {
+                setMemberPickerOpen(false);
+                setDetailsOpen(true);
+              }}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              disabled={
+                groupContactsLoading ||
+                memberBusy === "add" ||
+                newMemberIds.length === 0
+              }
+            >
+              {memberBusy === "add" && <Spinner />}
+              {t("chat.addSelectedMembers")}
+            </Button>
+          </div>
+        </form>
       </Modal>
     </div>
   );

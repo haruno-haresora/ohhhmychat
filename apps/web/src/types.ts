@@ -98,6 +98,7 @@ export interface WsEvent {
     | "message.updated"
     | "presence.changed"
     | "conversation.updated"
+    | "conversation.removed"
     | "contact.requested";
   payload: unknown;
 }

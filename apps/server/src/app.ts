@@ -142,6 +142,20 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
     if (!membership) throw new AppError(404, "CONVERSATION_NOT_FOUND", "会话不存在");
   };
 
+  const requireGroupOwner = (conversationUuid: string, userUuid: string) => {
+    const membership = manager.db.prepare(`
+      SELECT c.*, cm.member_role
+      FROM conversations c
+      JOIN conversation_members cm ON cm.conversation_uuid = c.uuid
+      WHERE c.uuid = ? AND c.kind = 'group' AND cm.user_uuid = ?
+    `).get(conversationUuid, userUuid) as DbRow | undefined;
+    if (!membership) throw new AppError(404, "CONVERSATION_NOT_FOUND", "群聊不存在");
+    if (membership.member_role !== "owner") {
+      throw new AppError(403, "OWNER_REQUIRED", "只有群主可以管理群成员");
+    }
+    return membership;
+  };
+
   const createDirectConversation = (firstUserUuid: string, secondUserUuid: string, createdBy: string) => {
     const pair = [firstUserUuid, secondUserUuid].sort();
     const pairKey = pair.join(":");
@@ -665,16 +679,7 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
     const auth = authenticate(request);
     const { id, userId } = z.object({ id: uuidSchema, userId: uuidSchema }).parse(request.params);
     const { role } = z.object({ role: groupMemberRoleSchema }).parse(request.body);
-    const conversation = manager.db.prepare(
-      "SELECT * FROM conversations WHERE uuid = ? AND kind = 'group'"
-    ).get(id) as DbRow | undefined;
-    if (!conversation) throw new AppError(404, "CONVERSATION_NOT_FOUND", "群聊不存在");
-    const actor = manager.db.prepare(`
-      SELECT member_role FROM conversation_members WHERE conversation_uuid = ? AND user_uuid = ?
-    `).get(id, auth.user.uuid) as { member_role: string } | undefined;
-    if (actor?.member_role !== "owner") {
-      throw new AppError(403, "OWNER_REQUIRED", "只有群主可以设置管理员");
-    }
+    const conversation = requireGroupOwner(id, auth.user.uuid);
     if (userId === conversation.created_by) {
       throw new AppError(409, "OWNER_ROLE_IMMUTABLE", "不能修改群主身份");
     }
@@ -692,6 +697,101 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
       { conversationUuid: id, userUuid: userId, role },
     );
     return { data: { conversationUuid: id, userUuid: userId, role } };
+  });
+
+  app.post("/api/conversations/:id/members", async (request, reply) => {
+    const auth = authenticate(request);
+    const { id } = z.object({ id: uuidSchema }).parse(request.params);
+    requireGroupOwner(id, auth.user.uuid);
+    const { memberIds } = z.object({
+      memberIds: z.array(uuidSchema).min(1).max(499)
+    }).parse(request.body);
+    const requestedIds = [...new Set(memberIds)].filter((memberId) => memberId !== auth.user.uuid);
+    const existingRows = manager.db.prepare(
+      "SELECT user_uuid FROM conversation_members WHERE conversation_uuid = ?"
+    ).all(id) as Array<{ user_uuid: string }>;
+    const existingIds = new Set(existingRows.map((member) => member.user_uuid));
+    const addedIds = requestedIds.filter((memberId) => !existingIds.has(memberId));
+    if (existingIds.size + addedIds.length > 500) {
+      throw new AppError(400, "GROUP_TOO_LARGE", "群聊成员不能超过 500 人");
+    }
+    if (addedIds.length) {
+      const placeholders = addedIds.map(() => "?").join(",");
+      const found = Number((manager.db.prepare(
+        `SELECT count(*) AS count FROM users WHERE uuid IN (${placeholders})`
+      ).get(...addedIds) as { count: number }).count);
+      if (found !== addedIds.length) throw new AppError(400, "INVALID_MEMBERS", "包含不存在的用户");
+
+      if (auth.user.role === "user") {
+        const friendRows = manager.db.prepare(`
+          SELECT CASE WHEN user_a = ? THEN user_b ELSE user_a END AS friend_uuid
+          FROM friendships WHERE user_a = ? OR user_b = ?
+        `).all(auth.user.uuid, auth.user.uuid, auth.user.uuid) as Array<{ friend_uuid: string }>;
+        const friendIds = new Set(friendRows.map((row) => row.friend_uuid));
+        if (addedIds.some((memberId) => !friendIds.has(memberId))) {
+          throw new AppError(403, "MEMBERS_NOT_FRIENDS", "只能邀请自己的好友加入群聊");
+        }
+      }
+
+      const joinedAt = now();
+      const insert = manager.db.prepare(`
+        INSERT INTO conversation_members(conversation_uuid, user_uuid, joined_at, member_role)
+        VALUES (?, ?, ?, 'member')
+      `);
+      manager.db.transaction(() => {
+        for (const memberId of addedIds) insert.run(id, memberId, joinedAt);
+      })();
+    }
+
+    const memberRows = manager.db.prepare(`
+      SELECT u.*, cm.member_role
+      FROM conversation_members cm JOIN users u ON u.uuid = cm.user_uuid
+      WHERE cm.conversation_uuid = ? ORDER BY u.display_name COLLATE NOCASE
+    `).all(id) as DbRow[];
+    const allMemberIds = memberRows.map((member) => String(member.uuid));
+    broadcastToUsers(allMemberIds, "conversation.updated", { conversationUuid: id });
+    return reply.code(addedIds.length ? 201 : 200).send({
+      data: { conversationUuid: id, members: memberRows.map(conversationMember) }
+    });
+  });
+
+  app.delete("/api/conversations/:id/members/:userId", async (request, reply) => {
+    const auth = authenticate(request);
+    const { id, userId } = z.object({ id: uuidSchema, userId: uuidSchema }).parse(request.params);
+    const conversation = requireGroupOwner(id, auth.user.uuid);
+    if (userId === conversation.created_by) {
+      throw new AppError(409, "OWNER_CANNOT_LEAVE", "群主不能移除自己，请解散群聊");
+    }
+    const result = manager.db.prepare(`
+      DELETE FROM conversation_members WHERE conversation_uuid = ? AND user_uuid = ?
+    `).run(id, userId);
+    if (!result.changes) throw new AppError(404, "MEMBER_NOT_FOUND", "群成员不存在");
+    const remainingRows = manager.db.prepare(
+      "SELECT user_uuid FROM conversation_members WHERE conversation_uuid = ?"
+    ).all(id) as Array<{ user_uuid: string }>;
+    broadcastToUsers(
+      remainingRows.map((member) => member.user_uuid),
+      "conversation.updated",
+      { conversationUuid: id },
+    );
+    broadcastToUsers([userId], "conversation.removed", { conversationUuid: id });
+    return reply.code(204).send();
+  });
+
+  app.delete("/api/conversations/:id", async (request, reply) => {
+    const auth = authenticate(request);
+    const { id } = z.object({ id: uuidSchema }).parse(request.params);
+    requireGroupOwner(id, auth.user.uuid);
+    const memberRows = manager.db.prepare(
+      "SELECT user_uuid FROM conversation_members WHERE conversation_uuid = ?"
+    ).all(id) as Array<{ user_uuid: string }>;
+    manager.db.prepare("DELETE FROM conversations WHERE uuid = ?").run(id);
+    broadcastToUsers(
+      memberRows.map((member) => member.user_uuid),
+      "conversation.removed",
+      { conversationUuid: id },
+    );
+    return reply.code(204).send();
   });
 
   app.get("/api/conversations/:id/messages", async (request) => {

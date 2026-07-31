@@ -567,6 +567,8 @@ snapshot: creating -> verifying -> ready
 | `/api/contacts`, `/api/contacts/requests/*` | 联系人和好友申请 |
 | `/api/conversations`, `/api/conversations/direct`, `/api/conversations/groups` | 会话、好友限定私聊/普通用户好友限定群聊 |
 | `/api/conversations/:id/members/:userId/role` | 群主任免群管理员 |
+| `/api/conversations/:id/members`, `/api/conversations/:id/members/:userId` | 群主添加/移除成员 |
+| `DELETE /api/conversations/:id` | 群主解散群聊 |
 | `/api/conversations/:id/messages` | 历史和发送 |
 | `/api/files`, `/api/files/:hash` | 单文件上传和鉴权下载 |
 | `/api/admin/stats`, `/api/admin/users/*`, `/api/admin/groups` | Dashboard、角色、直接临时密码重置、管理建群 |
