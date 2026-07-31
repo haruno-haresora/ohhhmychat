@@ -29,6 +29,7 @@ import {
 import { useTranslation } from "react-i18next";
 import clsx from "clsx";
 import { api, normalizeMessage, unwrapList } from "../lib/api";
+import { scrollChatToBottom } from "../lib/chatScroll";
 import { chatSocket } from "../lib/socket";
 import type { Attachment, Conversation, Message, User, WsEvent } from "../types";
 import { Avatar, Button, EmptyState, Modal, Spinner, TextField } from "../components/ui";
@@ -93,7 +94,7 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [roleBusy, setRoleBusy] = useState<string>();
   const [error, setError] = useState("");
-  const endRef = useRef<HTMLDivElement>(null);
+  const messagesPaneRef = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const recorderRef = useRef<MediaRecorder>();
   const recordingStreamRef = useRef<MediaStream>();
@@ -170,7 +171,12 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
       .finally(() => setLoadingMessages(false));
   }, [selectedId]);
 
-  useEffect(() => endRef.current?.scrollIntoView({ behavior: "smooth" }), [messages, attachments]);
+  useEffect(() => {
+    const pane = messagesPaneRef.current;
+    if (!pane) return;
+    const frame = window.requestAnimationFrame(() => scrollChatToBottom(pane));
+    return () => window.cancelAnimationFrame(frame);
+  }, [messages, attachments]);
 
   const selected = conversations.find((conversation) => conversation.id === selectedId);
   const visibleConversations = useMemo(() => {
@@ -473,7 +479,10 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
                 {t("chat.connectionLost")}
               </div>
             )}
-            <div className="scrollbar min-h-0 flex-1 overflow-y-auto px-3 py-5 sm:px-7">
+            <div
+              ref={messagesPaneRef}
+              className="scrollbar min-h-0 flex-1 overflow-y-auto px-3 py-5 sm:px-7"
+            >
               {loadingMessages ? (
                 <div className="grid h-full place-items-center text-muted">
                   <Spinner />
@@ -532,7 +541,6 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
                       </article>
                     );
                   })}
-                  <div ref={endRef} />
                 </div>
               )}
             </div>
