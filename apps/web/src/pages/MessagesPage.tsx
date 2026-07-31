@@ -32,6 +32,7 @@ import {
 import { useTranslation } from "react-i18next";
 import clsx from "clsx";
 import { api, normalizeMessage, unwrapList } from "../lib/api";
+import { shouldSubmitComposer } from "../lib/chatComposer";
 import { scrollChatToBottom } from "../lib/chatScroll";
 import { chatSocket } from "../lib/socket";
 import type { Attachment, Conversation, Message, User, WsEvent } from "../types";
@@ -677,7 +678,14 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
                     rows={1}
                     onChange={(event) => setText(event.target.value)}
                     onKeyDown={(event) => {
-                      if (event.key === "Enter" && !event.shiftKey) {
+                      if (
+                        shouldSubmitComposer({
+                          key: event.key,
+                          ctrlKey: event.ctrlKey,
+                          isComposing: event.nativeEvent.isComposing,
+                          desktop: window.innerWidth >= 768,
+                        })
+                      ) {
                         event.preventDefault();
                         event.currentTarget.form?.requestSubmit();
                       }
