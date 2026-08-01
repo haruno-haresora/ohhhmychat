@@ -34,10 +34,19 @@ import clsx from "clsx";
 import { api, normalizeMessage, unwrapList } from "../lib/api";
 import { shouldSubmitComposer } from "../lib/chatComposer";
 import { scrollChatToBottom } from "../lib/chatScroll";
+import {
+  MicrophoneError,
+  openMicrophone,
+  recordingExtension,
+  recordingMimeType,
+} from "../lib/recording";
 import { chatSocket } from "../lib/socket";
 import type { Attachment, Conversation, Message, User, WsEvent } from "../types";
 import { Avatar, Button, EmptyState, Modal, Spinner, TextField } from "../components/ui";
 import { Markdown } from "../components/Markdown";
+import { FilePreview } from "../components/FilePreview";
+import { CollaborationPanel } from "../components/CollaborationPanel";
+import { buildFilePreview, canPreviewFile, type FilePreviewModel } from "../lib/filePreview";
 
 function formatTime(value?: string) {
   if (!value) return "";
@@ -101,6 +110,7 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
   const [newMemberIds, setNewMemberIds] = useState<string[]>([]);
   const [memberBusy, setMemberBusy] = useState<string>();
   const [error, setError] = useState("");
+  const [moduleEpoch, setModuleEpoch] = useState(0);
   const messagesPaneRef = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const recorderRef = useRef<MediaRecorder>();
@@ -136,6 +146,11 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
       unsubscribeState();
     };
   }, [selectedId]);
+
+  useEffect(() => () => {
+    if (recorderRef.current?.state === "recording") recorderRef.current.stop();
+    recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
+  }, []);
 
   const consumeSocketEvent = (event: WsEvent) => {
     if (event.type === "message.created") {
@@ -173,6 +188,12 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
       setSelectedId((current) => current === conversationUuid ? undefined : current);
       setDetailsOpen(false);
       setMemberPickerOpen(false);
+    }
+    if (event.type === "module.changed") {
+      const payload = event.payload as { conversationUuid?: unknown };
+      if (String(payload?.conversationUuid ?? "") === selectedId) {
+        setModuleEpoch((value) => value + 1);
+      }
     }
   };
 
@@ -232,7 +253,10 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
         markdown,
         optimistic.attachments ?? [],
       );
-      setMessages((items) => [...items.filter((message) => message.id !== pendingId && message.id !== saved.id), saved]);
+      setMessages((items) => [
+        ...items.filter((message) => message.id !== pendingId && !saved.some((item) => item.id === message.id)),
+        ...saved,
+      ]);
     } catch (reason) {
       setMessages((items) =>
         items.map((message) => (message.id === pendingId ? { ...message, status: "failed" } : message)),
@@ -251,9 +275,11 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
       setRecording(false);
       return;
     }
+    let openedStream: MediaStream | undefined;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mimeType = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
+      const stream = await openMicrophone();
+      openedStream = stream;
+      const mimeType = recordingMimeType(MediaRecorder);
       const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
       recordingStreamRef.current = stream;
       recordingChunksRef.current = [];
@@ -261,11 +287,13 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
         if (event.data.size) recordingChunksRef.current.push(event.data);
       });
       recorder.addEventListener("stop", () => {
-        const blob = new Blob(recordingChunksRef.current, { type: recorder.mimeType || "audio/webm" });
+        const recordedMimeType = recorder.mimeType || mimeType || "audio/webm";
+        const blob = new Blob(recordingChunksRef.current, { type: recordedMimeType });
         recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
         recordingStreamRef.current = undefined;
+        recorderRef.current = undefined;
         if (!blob.size) return;
-        const file = new File([blob], `voice-${new Date().toISOString().replaceAll(":", "-")}.webm`, {
+        const file = new File([blob], `voice-${new Date().toISOString().replaceAll(":", "-")}.${recordingExtension(recordedMimeType)}`, {
           type: blob.type,
         });
         setUploading(file.name);
@@ -280,19 +308,35 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
       recorder.start();
       recorderRef.current = recorder;
       setRecording(true);
+      openedStream = undefined;
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : t("chat.microphoneUnavailable"));
+      openedStream?.getTracks().forEach((track) => track.stop());
+      if (reason instanceof MicrophoneError) {
+        setError(t(`chat.microphone.${reason.reason}`));
+      } else {
+        setError(reason instanceof Error ? reason.message : t("chat.microphoneUnavailable"));
+      }
     }
   };
 
   const upload = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
+    const files = [...(event.target.files ?? [])];
     event.target.value = "";
-    if (!file) return;
-    setUploading(file.name);
+    if (!files.length) return;
+    if (files.length > 20 && !currentUser.allowManyFiles) {
+      setError(t("chat.manyFilesPermissionRequired"));
+      return;
+    }
+    if (files.some((file) => file.size > 2 * 1024 ** 3) && !currentUser.allowLargeFiles) {
+      setError(t("chat.largeFilePermissionRequired"));
+      return;
+    }
+    setUploading(files.length === 1 ? files[0]?.name : t("chat.uploadingFiles", { count: files.length }));
     try {
-      const attachment = await api.files.upload(file);
-      setAttachments([attachment]);
+      const batchId = pendingMessageId();
+      const uploaded: Attachment[] = [];
+      for (const file of files) uploaded.push(await api.files.upload(file, undefined, { id: batchId, count: files.length }));
+      setAttachments((items) => [...items, ...uploaded]);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : t("chat.uploadFailed"));
     } finally {
@@ -577,6 +621,9 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
                 {t("chat.connectionLost")}
               </div>
             )}
+            {selected.type === "group" && (
+              <CollaborationPanel conversationId={selected.id} refreshKey={moduleEpoch} />
+            )}
             <div
               ref={messagesPaneRef}
               className="scrollbar min-h-0 flex-1 overflow-y-auto px-3 py-5 sm:px-7"
@@ -692,7 +739,7 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
                     }}
                   />
                   <div className="flex items-center gap-1">
-                    <input ref={fileInput} className="hidden" type="file" onChange={upload} />
+                    <input ref={fileInput} className="hidden" type="file" multiple onChange={upload} />
                     <Button
                       type="button"
                       variant="ghost"
@@ -996,12 +1043,14 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
 function AttachmentView({ attachment, own }: { attachment: Attachment; own: boolean }) {
   const { t } = useTranslation();
   const [previewOpen, setPreviewOpen] = useState(false);
-  const [preview, setPreview] = useState("");
+  const [preview, setPreview] = useState<FilePreviewModel>();
+  const [previewError, setPreviewError] = useState("");
   const [previewLoading, setPreviewLoading] = useState(false);
   const isMarkdown =
     attachment.mimeType.includes("markdown") ||
     attachment.mimeType === "text/plain" ||
     /\.md(?:own)?$/i.test(attachment.name);
+  const isPreviewable = canPreviewFile(attachment.name, attachment.mimeType);
 
   const togglePreview = async () => {
     if (previewOpen) {
@@ -1009,14 +1058,14 @@ function AttachmentView({ attachment, own }: { attachment: Attachment; own: bool
       return;
     }
     setPreviewOpen(true);
-    if (preview) return;
+    if (preview || previewError) return;
     setPreviewLoading(true);
     try {
       const response = await fetch(attachment.url, { credentials: "include" });
       if (!response.ok) throw new Error(`Preview failed (${response.status})`);
-      setPreview(await response.text());
+      setPreview(await buildFilePreview(attachment.name, attachment.mimeType, await response.arrayBuffer()));
     } catch (reason) {
-      setPreview(reason instanceof Error ? reason.message : t("chat.previewUnavailable"));
+      setPreviewError(reason instanceof Error ? reason.message : t("chat.previewUnavailable"));
     } finally {
       setPreviewLoading(false);
     }
@@ -1054,7 +1103,7 @@ function AttachmentView({ attachment, own }: { attachment: Attachment; own: bool
             {formatSize(attachment.size)}
           </span>
         </a>
-        {isMarkdown && (
+        {isPreviewable && (
           <button
             type="button"
             className="grid h-8 w-8 shrink-0 place-items-center rounded-lg hover:bg-black/10"
@@ -1068,7 +1117,15 @@ function AttachmentView({ attachment, own }: { attachment: Attachment; own: bool
       </div>
       {previewOpen && (
         <div className={clsx("max-h-80 overflow-auto border-t p-3", own ? "border-white/10" : "border-line")}>
-          {previewLoading ? <Spinner /> : <Markdown>{preview}</Markdown>}
+          {previewLoading ? (
+            <Spinner />
+          ) : previewError ? (
+            <p className="text-xs text-danger">{previewError}</p>
+          ) : preview && isMarkdown && preview.kind === "text" ? (
+            <Markdown>{preview.text}</Markdown>
+          ) : preview ? (
+            <FilePreview model={preview} />
+          ) : null}
         </div>
       )}
     </div>

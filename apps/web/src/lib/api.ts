@@ -5,9 +5,12 @@ import type {
   AuthPayload,
   ContactRequest,
   Conversation,
+  CollaborationChange,
+  CollaborationModule,
   Message,
   Role,
   User,
+  UserGroup,
   Workspace,
   WorkspaceSnapshot,
 } from "../types";
@@ -63,6 +66,9 @@ export function normalizeUser(value: unknown): User {
     displayName: String(user.displayName ?? user.display_name ?? user.username ?? ""),
     bio: user.bio ? String(user.bio) : "",
     role: (user.role ?? "user") as Role,
+    accountStatus: user.status === "deleted" ? "deleted" : "active",
+    allowLargeFiles: Boolean(user.allowLargeFiles),
+    allowManyFiles: Boolean(user.allowManyFiles),
     avatarUrl: user.avatarUrl ? String(user.avatarUrl) : undefined,
     presence: user.presence as User["presence"],
     membershipRole: ["owner", "admin", "member"].includes(String(user.membershipRole))
@@ -223,34 +229,88 @@ export const api = {
         method: "DELETE",
       }),
     send: async (id: string, content: string, markdown: boolean, attachments: Attachment[]) => {
-      // The current server stores one deduplicated attachment per message. Extra queued
-      // files are sent as their own messages by future batch-capable server versions.
-      const value = await request<{ message: unknown }>(`/conversations/${encodeURIComponent(id)}/messages`, {
-        method: "POST",
-        body: JSON.stringify({
-          content,
-          kind: attachments[0]?.mimeType.startsWith("image/")
-            ? "image"
-            : attachments[0]?.mimeType.startsWith("audio/")
-              ? "audio"
-              : attachments[0]
-                ? "file"
-                : markdown
-                  ? "markdown"
-                  : "text",
-          attachmentHash: attachments[0]?.id,
-        }),
-      });
-      return { ...normalizeMessage(value.message), attachments: attachments.length ? attachments : undefined };
+      const queued = attachments.length ? attachments : [undefined];
+      const saved: Message[] = [];
+      for (let index = 0; index < queued.length; index += 1) {
+        const attachment = queued[index];
+        const value = await request<{ message: unknown }>(`/conversations/${encodeURIComponent(id)}/messages`, {
+          method: "POST",
+          body: JSON.stringify({
+            content: index === 0 ? content : "",
+            kind: attachment?.mimeType.startsWith("image/")
+              ? "image"
+              : attachment?.mimeType.startsWith("audio/")
+                ? "audio"
+                : attachment
+                  ? "file"
+                  : markdown
+                    ? "markdown"
+                    : "text",
+            attachmentHash: attachment?.id,
+          }),
+        });
+        saved.push({ ...normalizeMessage(value.message), attachments: attachment ? [attachment] : undefined });
+      }
+      return saved;
     },
   },
+  modules: {
+    list: async (conversationId: string) => {
+      const value = await request<{ modules: CollaborationModule[] }>(
+        `/conversations/${encodeURIComponent(conversationId)}/modules`,
+      );
+      return value.modules;
+    },
+    create: async (conversationId: string, type: CollaborationModule["type"], title: string) => {
+      const value = await request<{ module: CollaborationModule }>(
+        `/conversations/${encodeURIComponent(conversationId)}/modules`,
+        { method: "POST", body: JSON.stringify({ type, title, pinned: true }) },
+      );
+      return value.module;
+    },
+    change: async (
+      conversationId: string,
+      moduleId: string,
+      expectedRevision: number,
+      change: Record<string, unknown>,
+    ) => {
+      const value = await request<{ module: CollaborationModule }>(
+        `/conversations/${encodeURIComponent(conversationId)}/modules/${encodeURIComponent(moduleId)}/changes`,
+        { method: "POST", body: JSON.stringify({ expectedRevision, change }) },
+      );
+      return value.module;
+    },
+    history: async (conversationId: string, moduleId: string, target?: string) => {
+      const query = target ? `?target=${encodeURIComponent(target)}` : "";
+      return request<{ chainValid: boolean; changes: CollaborationChange[] }>(
+        `/conversations/${encodeURIComponent(conversationId)}/modules/${encodeURIComponent(moduleId)}/history${query}`,
+      );
+    },
+    archive: (conversationId: string, moduleId: string) =>
+      request<void>(
+        `/conversations/${encodeURIComponent(conversationId)}/modules/${encodeURIComponent(moduleId)}`,
+        { method: "DELETE" },
+      ),
+  },
   files: {
-    upload: async (file: File, onProgress?: (progress: number) => void) => {
+    upload: async (
+      file: File,
+      onProgress?: (progress: number) => void,
+      batch?: { id: string; count: number },
+    ) => {
       const formData = new FormData();
       formData.set("file", file);
       // fetch has no portable upload progress API; represent queued/uploaded states honestly.
       onProgress?.(15);
-      const result = await request<{ attachment: unknown }>("/files", { method: "POST", body: formData });
+      const result = await request<{ attachment: unknown }>("/files", {
+        method: "POST",
+        body: formData,
+        headers: {
+          "X-File-Size": String(file.size),
+          "X-Upload-Batch-Count": String(batch?.count ?? 1),
+          ...(batch ? { "X-Upload-Batch-Id": batch.id } : {}),
+        },
+      });
       onProgress?.(100);
       return normalizeAttachment(result.attachment);
     },
@@ -318,6 +378,45 @@ export const api = {
       });
       return normalizeUser(value.user);
     },
+    createUsers: async (users: Array<{
+      username: string;
+      password: string;
+      displayName?: string;
+      role: "admin" | "user";
+    }>) => {
+      const value = await request<{ users: unknown[] }>("/admin/users/batch", {
+        method: "POST",
+        body: JSON.stringify({ users }),
+      });
+      return value.users.map(normalizeUser);
+    },
+    setFilePermissions: async (id: string, allowLargeFiles: boolean, allowManyFiles: boolean) => {
+      const value = await request<{ user: unknown }>(`/admin/users/${encodeURIComponent(id)}/permissions`, {
+        method: "PATCH",
+        body: JSON.stringify({ allowLargeFiles, allowManyFiles }),
+      });
+      return normalizeUser(value.user);
+    },
+    deleteUser: (id: string) => request<void>(`/admin/users/${encodeURIComponent(id)}`, { method: "DELETE" }),
+    userGroups: async () => {
+      const value = await request<{ groups: UserGroup[] }>("/admin/user-groups");
+      return value.groups;
+    },
+    createUserGroup: async (name: string, description: string, memberIds: string[]) => {
+      const value = await request<{ group: UserGroup }>("/admin/user-groups", {
+        method: "POST",
+        body: JSON.stringify({ name, description, memberIds }),
+      });
+      return value.group;
+    },
+    setUserGroupMembers: async (id: string, memberIds: string[]) => {
+      const value = await request<{ group: UserGroup }>(`/admin/user-groups/${encodeURIComponent(id)}/members`, {
+        method: "PUT",
+        body: JSON.stringify({ memberIds }),
+      });
+      return value.group;
+    },
+    deleteUserGroup: (id: string) => request<void>(`/admin/user-groups/${encodeURIComponent(id)}`, { method: "DELETE" }),
     createGroup: async (name: string, memberIds: string[]) => {
       const value = await request<Raw>("/admin/groups", {
         method: "POST",

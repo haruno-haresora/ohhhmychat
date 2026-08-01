@@ -2,6 +2,18 @@
 
 本文件记录需求、判断、权衡和执行。新记录按时间倒序排列。
 
+## 2026-08-01 — 现场协作、组织管理、文件预览与麦克风修复
+
+- 将 root 不变量从“至少一个”收紧为“每 Workspace 恰好一个”：迁移会保留最早 root、将历史额外 root 降为 admin，并建立部分唯一索引；所有 API 禁止创建第二个 root、删除或降级唯一 root。
+- 增加 admin/root 批量创建账户、软删除/撤销会话、用户组及成员编组；root 可管理 admin，admin 仍只能管理普通用户。
+- 用户增加 `allow_large_files`/`allow_many_files`。客户端与服务端共同限制单文件超过 2 GiB及一次超过 20 个文件；服务端在真实流大小越界时再次中止，root 两项权限固定开启。
+- 群聊增加 `collaboration_modules` 与 `collaboration_changes`：表格、清单、Checklist 均以乐观修订号写入；每次变化保存 target、before/after、actor、服务器时间、前哈希与 HMAC-SHA256，读取和写入前验证链头。审计密钥独立保存在数据目录 `.audit-secret`，数据库篡改会让模块进入只读。
+- Web 在群聊顶部支持多个置顶模块，表格/清单完整增删改；单元格和项目支持右键/长按查看类似 Git 的增减差异与哈希。
+- 新增纯前端安全预览管线：文本数据格式、sandbox HTML、Open XML XLSX/DOCX/PPTX 解包解析，以及旧 XLS/DOC/PPT 的保守文本提取；不执行宏、脚本或远程资源。
+- 麦克风修复分成两层：前端区分安全上下文、拒绝、占用与不支持，按浏览器选择 WebM/Ogg/MP4；Fastify 可通过 `OMC_TLS_CERT`/`OMC_TLS_KEY` 直接启动 HTTPS，解决 LAN IP 纯 HTTP 无法获得 `getUserMedia` 的根因。
+- Markdown 补齐聊天软换行、Obsidian `[!TYPE]+/-`、GFM 表格/Checklist/删除线样式并阻断远程图片；增加覆盖测试。
+- 验证：服务端集成测试 9/9、Web 测试 10/10、前后端 TypeScript 检查与生产构建通过。
+
 ## 2026-07-31 — 消息输入快捷键调整
 
 - 取消 Enter 直接发送，普通 Enter 与 Shift+Enter 均保留为换行。

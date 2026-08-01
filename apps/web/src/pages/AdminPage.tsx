@@ -20,6 +20,7 @@ import clsx from "clsx";
 import type { AdminStats, Role, User, Workspace } from "../types";
 import { api, unwrapList } from "../lib/api";
 import { Avatar, Button, Modal, Spinner, TextField } from "../components/ui";
+import { AdminPeopleTools } from "../components/AdminPeopleTools";
 
 function humanBytes(value: number) {
   if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KB`;
@@ -235,19 +236,18 @@ export function AdminPage({ currentUser }: { currentUser: User }) {
                           <td className="px-5 py-3.5">
                             <span className={clsx("inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px]", user.presence === "online" ? "bg-success/10 text-success" : "bg-canvas text-muted")}>
                               <span className={clsx("h-1.5 w-1.5 rounded-full", user.presence === "online" ? "bg-success" : "bg-muted")} />
-                              {user.presence === "online" ? t("common.online") : t("common.offline")}
+                              {user.accountStatus === "deleted" ? "deleted" : user.presence === "online" ? t("common.online") : t("common.offline")}
                             </span>
                           </td>
                           <td className="px-5 py-3.5">
                             <select
                               className="h-8 rounded-lg border border-line bg-raised px-2 text-xs font-medium outline-none focus:border-accent"
                               value={user.role}
-                              disabled={busy === user.id || user.id === currentUser.id || currentUser.role !== "root"}
+                              disabled={busy === user.id || user.id === currentUser.id || currentUser.role !== "root" || user.accountStatus === "deleted"}
                               onChange={(event) => void setRole(user, event.target.value as Role)}
                             >
                               <option value="user">user</option>
                               <option value="admin">admin</option>
-                              {currentUser.role === "root" && <option value="root">root</option>}
                             </select>
                           </td>
                           <td className="px-5 py-3.5 text-right">
@@ -257,6 +257,7 @@ export function AdminPage({ currentUser }: { currentUser: User }) {
                               className="h-8 w-8"
                               disabled={
                                 busy === user.id ||
+                                user.accountStatus === "deleted" ||
                                 (currentUser.role === "admin" && user.role !== "user")
                               }
                               onClick={() => {
@@ -287,6 +288,8 @@ export function AdminPage({ currentUser }: { currentUser: User }) {
                 </div>
               </aside>
             </div>
+
+            <AdminPeopleTools currentUser={currentUser} users={users} onUsersChange={setUsers} />
 
             <section className="mt-5 overflow-hidden rounded-3xl border border-line bg-surface shadow-panel">
               <header className="flex flex-col gap-4 border-b border-line p-5 sm:flex-row sm:items-center sm:justify-between">

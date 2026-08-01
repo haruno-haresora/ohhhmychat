@@ -197,6 +197,23 @@ button {
 .markdown ul { list-style: disc; }
 .markdown ol { list-style: decimal; }
 
+.markdown .contains-task-list,
+.markdown .task-list-item {
+  list-style: none;
+  padding-left: 0;
+}
+
+.markdown .task-list-item input {
+  margin-right: 0.45rem;
+  accent-color: rgb(var(--accent));
+}
+
+.markdown-image-blocked {
+  font-size: 0.85em;
+  font-style: italic;
+  opacity: 0.72;
+}
+
 .markdown a {
   color: inherit;
   font-weight: 600;

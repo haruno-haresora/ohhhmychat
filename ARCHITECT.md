@@ -259,12 +259,16 @@ direct_pairs
 attachments
 attachment_uploaders
 messages
+user_groups
+user_group_members
+collaboration_modules
+collaboration_changes
 ```
 
 已实现的关键约束：
 
 - `users.uuid` 为主键，`username COLLATE NOCASE UNIQUE` 可修改。
-- 首用户按事务内用户计数成为 `root`；角色修改接口阻止移除最后一个 `root`。
+- 首用户按事务内用户计数成为唯一 `root`；部分唯一索引与角色接口共同阻止第二个 root、删除或降级 root。
 - `friendships(user_a, user_b)` 使用排序 UUID 作为复合主键。
 - `direct_pairs.pair_key` 保证同一好友对只有一个私聊。
 - 接受好友申请时，好友关系与唯一私聊在同一事务中创建；重复接受返回已有结果。
@@ -274,7 +278,7 @@ messages
 - `attachments.hash` 是每 workspace 的附件元数据主键；物理 Blob 位于实例级共享目录。
 - `attachment_uploaders(hash, user_uuid)` 记录所有上传过同一内容的用户，解决 `attachments.created_by` 只能记录首位上传者的问题，并用于附件再次引用与下载授权。
 
-当前尚无用户状态、设备实体、重置申请、会话事件、已读游标、群主转让/成员退出、审计表和快照引用表。后文 schema 是目标模型，实施时必须通过迁移演进，不能当作当前数据库事实。
+Unreleased 迁移已为用户增加 `status`、`allow_large_files`、`allow_many_files`，并建立唯一 root 部分索引、用户组与协作模块审计链。当前仍无设备实体、重置申请、通用会话事件、已读游标、群主转让/成员退出、通用管理审计表和快照引用表。后文 schema 是目标模型，实施时必须通过迁移演进，不能当作当前数据库事实。
 
 ### 7.1 标识、时间和删除
 
@@ -319,7 +323,23 @@ password_reset_requests
   requested_at, handled_at, handled_by UUID NULL
 ```
 
-数据库约束/事务必须保证最后一个活动 `root` 无法被禁用、删除或降级。首用户 `root` 的判断与插入在 `BEGIN IMMEDIATE` 事务中完成。
+数据库部分唯一索引与事务共同保证每工作区恰好一个活动 `root`，且该账户无法被禁用、删除或降级。首用户 `root` 的判断与插入在事务中完成；任何管理 API 的可选角色只允许 `admin`/`user`。
+
+#### 现场协作模块与审计链（Unreleased 已实现）
+
+```text
+collaboration_modules
+  uuid, conversation_uuid, module_type(table/list/checklist)
+  title, state_json, revision, head_hash, pinned
+  created_by, created_at, updated_at, archived_at
+
+collaboration_changes
+  uuid, module_uuid, revision, actor_uuid
+  operation, target, before_json, after_json
+  prev_hash, entry_hash, created_at
+```
+
+每次修改带 `expectedRevision`，在同一 SQLite 事务中更新状态并追加变化。`entry_hash` 是以数据目录独立 `.audit-secret` 为密钥，对模块 ID、修订号、actor、operation、target、before/after、前哈希和服务器时间计算的 HMAC-SHA256。读取和修改前从创世记录重新验证到 `head_hash`；失败时模块只读。数据库与密钥均被同一高权限攻击者完全控制时仍不能提供绝对不可篡改保证，因此运维备份应同时外部保存链头/快照校验和。
 
 #### 联系人与会话
 
@@ -979,6 +999,13 @@ ADR 的“接受”表示方向已确定，不等于代码全部实现；以每�
 - **决策**：remark/rehype 为统一管线，raw HTML 默认关闭，最终严格清理。
 - **原因**：同时满足 GFM、数学、Callout 和 React 安全渲染。
 - **代价**：自定义 Callout、KaTeX 白名单和性能限制需要专项测试。
+
+### ADR-011：协作模块使用乐观修订与 HMAC 前向哈希链
+
+- **状态**：接受并实现基础版本
+- **决策**：表格/清单状态使用单行 JSON 快照承担读取，以不可删除的逐修订 change 行记录差异；写入必须携带期望修订号，并以独立服务端密钥计算前向 HMAC 链。
+- **原因**：现场协作需要低延迟完整状态读取、明确并发冲突和可定位到单元格的修改历史；普通 SHA 链无法阻止只改数据库后重算整链。
+- **代价**：需要保护并备份 `.audit-secret`；极高权限磁盘攻击仍需外部链头/签名快照才能进一步抵御。
 
 ## 20. 演进触发条件
 

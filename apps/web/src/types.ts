@@ -10,6 +10,9 @@ export interface User {
   displayName: string;
   bio?: string;
   role: Role;
+  accountStatus?: "active" | "deleted";
+  allowLargeFiles?: boolean;
+  allowManyFiles?: boolean;
   avatarUrl?: string;
   presence?: Presence;
   membershipRole?: "owner" | "admin" | "member";
@@ -81,6 +84,45 @@ export interface WorkspaceSnapshot {
   createdAt: string;
 }
 
+export interface UserGroup {
+  id: string;
+  name: string;
+  description: string;
+  members: User[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CollaborationModule {
+  id: string;
+  conversationId: string;
+  type: "table" | "list" | "checklist";
+  title: string;
+  state: {
+    columns?: Array<{ id: string; label: string }>;
+    rows?: Array<{ id: string; cells: Record<string, string> }>;
+    items?: Array<{ id: string; text: string; checked?: boolean }>;
+  };
+  revision: number;
+  headHash: string;
+  pinned: boolean;
+  chainValid: boolean;
+  updatedAt: string;
+}
+
+export interface CollaborationChange {
+  id: string;
+  revision: number;
+  actor: Pick<User, "id" | "username" | "displayName"> | null;
+  operation: string;
+  target: string;
+  before: unknown;
+  after: unknown;
+  prevHash: string;
+  hash: string;
+  createdAt: string;
+}
+
 export interface ApiList<T> {
   items: T[];
   nextCursor?: string;
@@ -99,6 +141,7 @@ export interface WsEvent {
     | "presence.changed"
     | "conversation.updated"
     | "conversation.removed"
+    | "module.changed"
     | "contact.requested";
   payload: unknown;
 }

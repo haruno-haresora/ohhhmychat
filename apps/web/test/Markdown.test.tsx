@@ -24,3 +24,23 @@ test("renders math while dropping unsafe raw HTML and URLs", () => {
   assert.doesNotMatch(html, /<script/);
   assert.doesNotMatch(html, /javascript:/);
 });
+
+test("renders GFM tables, task lists, strikethrough and chat soft breaks", () => {
+  const html = renderToStaticMarkup(
+    <Markdown>{"| Channel | Ready |\n| --- | --- |\n| 1 | yes |\n\n- [x] patched\n- [ ] checked\n\n~~old~~\nnew line\nnext line"}</Markdown>,
+  );
+
+  assert.match(html, /<table>/);
+  assert.match(html, /type="checkbox"/);
+  assert.match(html, /checked=""/);
+  assert.match(html, /<del>old<\/del>/);
+  assert.match(html, /new line<br\/>\nnext line/);
+});
+
+test("supports collapsed and expanded Obsidian callout markers", () => {
+  const html = renderToStaticMarkup(
+    <Markdown>{"> [!WARNING]- Power\n> Verify distro before energizing."}</Markdown>,
+  );
+  assert.match(html, /callout-warning/);
+  assert.doesNotMatch(html, /\[!WARNING\]-/);
+});

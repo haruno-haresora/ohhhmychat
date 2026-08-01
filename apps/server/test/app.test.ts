@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import type { FastifyInstance } from "fastify";
 import { buildApp } from "../src/app.js";
@@ -44,7 +45,7 @@ after(async () => {
 test("configuration is same-origin by default and accepts boolean aliases", () => {
   const defaults = loadConfig({});
   assert.equal(defaults.corsOrigins, false);
-  assert.match(defaults.webRoot ?? "", /apps\/web\/dist$/);
+  assert.match((defaults.webRoot ?? "").replaceAll("\\", "/"), /apps\/web\/dist$/);
 
   const configured = loadConfig({
     COOKIE_SECURE: "1",
@@ -428,4 +429,162 @@ test("root can reset passwords and an admin cannot reset a root password", async
     payload: { password: "admin-must-not-reset-root" }
   });
   assert.equal(forbidden.statusCode, 403);
+});
+
+test("one immutable root manages admins, batch users, groups, and file permissions", async () => {
+  const secondRoot = await app.inject({
+    method: "PATCH",
+    url: `/api/admin/users/${userUuid}/role`,
+    headers: deviceHeaders(rootCookie),
+    payload: { role: "root" }
+  });
+  assert.equal(secondRoot.statusCode, 400);
+
+  const batch = await app.inject({
+    method: "POST",
+    url: "/api/admin/users/batch",
+    headers: deviceHeaders(rootCookie),
+    payload: {
+      users: [
+        { username: "stagehand", password: "stagehand-password", displayName: "Stage Hand", role: "user" },
+        { username: "showadmin", password: "showadmin-password", displayName: "Show Admin", role: "admin" }
+      ]
+    }
+  });
+  assert.equal(batch.statusCode, 201);
+  const createdUsers = batch.json().data.users as Array<{ uuid: string; username: string }>;
+  const stagehand = createdUsers.find((user) => user.username === "stagehand");
+  assert.ok(stagehand);
+
+  const adminCreatesAdmin = await app.inject({
+    method: "POST",
+    url: "/api/admin/users/batch",
+    headers: deviceHeaders(userCookie),
+    payload: { users: [{ username: "forbiddenadmin", password: "forbidden-password", role: "admin" }] }
+  });
+  assert.equal(adminCreatesAdmin.statusCode, 403);
+
+  const permissions = await app.inject({
+    method: "PATCH",
+    url: `/api/admin/users/${stagehand.uuid}/permissions`,
+    headers: deviceHeaders(rootCookie),
+    payload: { allowLargeFiles: true, allowManyFiles: true }
+  });
+  assert.equal(permissions.statusCode, 200);
+  assert.equal(permissions.json().data.user.allowLargeFiles, true);
+  assert.equal(permissions.json().data.user.allowManyFiles, true);
+
+  const userGroup = await app.inject({
+    method: "POST",
+    url: "/api/admin/user-groups",
+    headers: deviceHeaders(userCookie),
+    payload: { name: "Audio", description: "Audio crew", memberIds: [stagehand.uuid] }
+  });
+  assert.equal(userGroup.statusCode, 201);
+  assert.equal(userGroup.json().data.group.members[0].uuid, stagehand.uuid);
+
+  const rootPermissions = await app.inject({
+    method: "PATCH",
+    url: `/api/admin/users/${rootUuid}/permissions`,
+    headers: deviceHeaders(rootCookie),
+    payload: { allowLargeFiles: false, allowManyFiles: false }
+  });
+  assert.equal(rootPermissions.statusCode, 409);
+});
+
+test("group collaboration modules keep cell history in a verified hash chain", async () => {
+  const group = await app.inject({
+    method: "POST",
+    url: "/api/admin/groups",
+    headers: deviceHeaders(rootCookie),
+    payload: { name: "Show control", memberIds: [userUuid] }
+  });
+  assert.equal(group.statusCode, 201);
+  const conversationUuid = group.json().data.uuid as string;
+
+  const created = await app.inject({
+    method: "POST",
+    url: `/api/conversations/${conversationUuid}/modules`,
+    headers: deviceHeaders(userCookie),
+    payload: { type: "table", title: "Channel sheet", pinned: true }
+  });
+  assert.equal(created.statusCode, 201);
+  const module = created.json().data.module;
+  assert.equal(module.chainValid, true);
+  const columnId = module.state.columns[0].id as string;
+  const rowId = randomUUID();
+
+  const addedRow = await app.inject({
+    method: "POST",
+    url: `/api/conversations/${conversationUuid}/modules/${module.id}/changes`,
+    headers: deviceHeaders(rootCookie),
+    payload: { expectedRevision: 1, change: { action: "add_row", rowId } }
+  });
+  assert.equal(addedRow.statusCode, 200);
+  assert.equal(addedRow.json().data.module.revision, 2);
+
+  const editedCell = await app.inject({
+    method: "POST",
+    url: `/api/conversations/${conversationUuid}/modules/${module.id}/changes`,
+    headers: deviceHeaders(userCookie),
+    payload: {
+      expectedRevision: 2,
+      change: { action: "set_cell", rowId, columnId, value: "Ready" }
+    }
+  });
+  assert.equal(editedCell.statusCode, 200);
+  assert.equal(editedCell.json().data.module.chainValid, true);
+
+  const conflict = await app.inject({
+    method: "POST",
+    url: `/api/conversations/${conversationUuid}/modules/${module.id}/changes`,
+    headers: deviceHeaders(rootCookie),
+    payload: { expectedRevision: 2, change: { action: "set_cell", rowId, columnId, value: "Stale" } }
+  });
+  assert.equal(conflict.statusCode, 409);
+
+  const target = `cell:${rowId}:${columnId}`;
+  const history = await app.inject({
+    method: "GET",
+    url: `/api/conversations/${conversationUuid}/modules/${module.id}/history?target=${encodeURIComponent(target)}`,
+    headers: deviceHeaders(userCookie)
+  });
+  assert.equal(history.statusCode, 200);
+  assert.equal(history.json().data.chainValid, true);
+  assert.equal(history.json().data.changes.length, 1);
+  assert.equal(history.json().data.changes[0].before, "");
+  assert.equal(history.json().data.changes[0].after, "Ready");
+  assert.equal(history.json().data.changes[0].actor.id, userUuid);
+});
+
+test("large and many-file uploads require explicit per-user permission", async () => {
+  const largeDenied = await app.inject({
+    method: "POST",
+    url: "/api/files",
+    headers: {
+      ...deviceHeaders(userCookie),
+      "x-file-size": String(2 * 1024 * 1024 * 1024 + 1)
+    }
+  });
+  assert.equal(largeDenied.statusCode, 403);
+  assert.equal(largeDenied.json().error.code, "LARGE_FILE_PERMISSION_REQUIRED");
+
+  const manyDenied = await app.inject({
+    method: "POST",
+    url: "/api/files",
+    headers: { ...deviceHeaders(userCookie), "x-upload-batch-count": "21" }
+  });
+  assert.equal(manyDenied.statusCode, 403);
+  assert.equal(manyDenied.json().error.code, "MANY_FILES_PERMISSION_REQUIRED");
+
+  const rootAllowedPastPolicyGate = await app.inject({
+    method: "POST",
+    url: "/api/files",
+    headers: {
+      ...deviceHeaders(rootCookie),
+      "x-file-size": String(2 * 1024 * 1024 * 1024 + 1),
+      "x-upload-batch-count": "21"
+    }
+  });
+  assert.notEqual(rootAllowedPastPolicyGate.statusCode, 403);
 });

@@ -11,6 +11,8 @@ export interface ServerConfig {
   secureCookies: boolean;
   sessionDays: number;
   maxUploadBytes: number;
+  tlsCertPath?: string;
+  tlsKeyPath?: string;
 }
 
 function booleanValue(value: string | undefined) {
@@ -37,8 +39,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     dataDir,
     webRoot: path.resolve(env.OMC_WEB_ROOT ?? env.WEB_ROOT ?? defaultWebRoot),
     corsOrigins: origins?.includes("*") ? true : (origins?.length ? origins : false),
-    secureCookies: booleanValue(env.OMC_SECURE_COOKIES ?? env.COOKIE_SECURE),
+    secureCookies: booleanValue(env.OMC_SECURE_COOKIES ?? env.COOKIE_SECURE) || Boolean(env.OMC_TLS_CERT && env.OMC_TLS_KEY),
     sessionDays: Number(env.OMC_SESSION_DAYS ?? 30),
-    maxUploadBytes: Number(env.OMC_MAX_UPLOAD_BYTES ?? env.MAX_UPLOAD_BYTES ?? 50 * 1024 * 1024)
+    maxUploadBytes: Number(env.OMC_MAX_UPLOAD_BYTES ?? env.MAX_UPLOAD_BYTES ?? 8 * 1024 * 1024 * 1024),
+    tlsCertPath: env.OMC_TLS_CERT ? path.resolve(env.OMC_TLS_CERT) : undefined,
+    tlsKeyPath: env.OMC_TLS_KEY ? path.resolve(env.OMC_TLS_KEY) : undefined
   };
 }

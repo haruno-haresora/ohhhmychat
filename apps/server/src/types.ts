@@ -7,6 +7,9 @@ export interface PublicUser {
   bio: string;
   role: Role;
   avatarUrl?: string;
+  status: "active" | "deleted";
+  allowLargeFiles: boolean;
+  allowManyFiles: boolean;
   createdAt: string;
 }
 

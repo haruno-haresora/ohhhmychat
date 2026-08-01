@@ -11,6 +11,10 @@ OhhhMyChat 是一个面向办公室、会议、课堂和临时活动的局域网
 - Markdown、GFM、LaTeX 与 Obsidian Callout 消息渲染
 - 简体中文/英语、明暗/跟随系统主题、衬线/无衬线字体
 - `root`、`admin`、`user` 三级权限和管理员 Dashboard
+- 唯一且不可降级的 `root`、管理员批量建号、用户组与账户停用
+- 群聊置顶表格/清单/Checklist，逐单元格修改历史及 HMAC 哈希审计链
+- CSV、XLS(X)、HTML、XML、PPT(X)、DOC(X)、JSON、YAML 等附件的本地安全预览
+- 按成员控制超过 2 GiB 大文件及一次超过 20 个文件的发送权限
 - 多 Workspace 数据库、快照及会议场景的数据隔离
 - 桌面端与移动端响应式界面
 
@@ -57,6 +61,16 @@ http://<服务器局域网 IP>:4173
 
 请在服务器防火墙中仅向可信局域网开放该端口。若网络中存在不可信设备，建议通过 Caddy、Nginx 等反向代理启用 HTTPS，并设置 `COOKIE_SECURE=1`。
 
+局域网客户端要使用麦克风，页面必须是浏览器信任的 HTTPS 安全上下文。可由反向代理终止 TLS，也可直接配置服务端：
+
+```bash
+OMC_TLS_CERT=./certs/lan-cert.pem
+OMC_TLS_KEY=./certs/lan-key.pem
+COOKIE_SECURE=1
+```
+
+证书必须包含用户实际访问的主机名或 LAN IP，并被客户端系统/浏览器信任；之后使用 `https://<服务器地址>:4173`。纯 HTTP 的 LAN IP 页面无法通过前端代码绕过浏览器麦克风限制。
+
 ### Docker Compose
 
 ```bash
@@ -96,6 +110,10 @@ Markdown 会经过 HTML 安全过滤。附件使用内容哈希寻址；相同�
 
 支持的浏览器可以直接录制、试听并发送语音。Markdown 文件在聊天中可直接安全预览。普通用户也可从联系人中多选成员并创建群聊。
 
+群聊顶部可同时置顶动态表格、普通清单和 Checklist。群成员可以增删改内容；表格单元格或清单项目可通过右键/长按查看修改人、服务器 UTC 时间、修改前后差异、修订号和哈希。服务端在每次写入前校验整条 HMAC 哈希链；校验失败时模块自动只读。
+
+附件预览支持 CSV、JSON、YAML、XML、HTML、Markdown/文本，以及 XLSX、DOCX、PPTX。旧版 XLS/DOC/PPT 使用安全的本地文本提取，不执行宏或嵌入对象。HTML 在无脚本、无网络权限的 sandbox 中展示；单个预览上限为 25 MiB，超限仍可下载原文件。
+
 ### 外观与语言
 
 在“设置”中可选择简体中文或英语、浅色/深色/跟随系统主题，以及 Noto Sans/Noto Serif 字体栈。Noto Sans SC、Noto Serif SC 和 Noto Color Emoji 已打包在生产构建中，不会访问远程字体服务。选择保存在当前浏览器中。
@@ -106,7 +124,9 @@ Markdown 会经过 HTML 安全过滤。附件使用内容哈希寻址；相同�
 
 `admin` 和 `root` 会看到“管理”模块，可查看用户、在线人数、会话、消息、附件和磁盘占用等统计，亦可创建群聊、重置密码和管理 Workspace。
 
-只有 `root` 可以授予或撤销 `admin` 权限。系统必须始终保留至少一个 `root`，且不可通过普通管理接口删除最后一个 root。
+每个 Workspace 只能有一个 `root`。唯一 root 不能删除、降级或给自己降级，也不能再创建第二个 root；只有 root 可以创建、提升、降级或停用 admin。admin/root 可一次批量创建最多 200 个账户，并可建立用户组、调整成员归组。
+
+每个非 root 成员都有“大文件”和“多文件”两个独立开关。默认禁止发送单文件超过 2 GiB 或一次选择超过 20 个文件；root 默认且始终拥有两项权限。需要临时发送时，由 admin/root 在管理面板开启后再重试。
 
 ### Workspace 与会议快照
 

@@ -15,7 +15,7 @@ function textFromNode(value: ReactNode): string {
   return "";
 }
 
-const calloutPattern = /^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\+?[ \t]*(.*?)(?:\n|$)/i;
+const calloutPattern = /^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][+-]?[ \t]*(.*?)(?:\n|$)/i;
 const calloutTypes = /^(NOTE|TIP|IMPORTANT|WARNING|CAUTION)$/;
 
 const sanitizeSchema = {
@@ -63,6 +63,24 @@ function remarkCallouts() {
   };
 }
 
+function remarkChatBreaks() {
+  return (tree: MarkdownNode) => {
+    const visit = (node: MarkdownNode) => {
+      if (node.children) {
+        node.children = node.children.flatMap((child) => {
+          if (child.type !== "text" || !child.value?.includes("\n")) return [child];
+          return child.value.split("\n").flatMap((part, index, parts) => [
+            { type: "text", value: part },
+            ...(index < parts.length - 1 ? [{ type: "break" }] : []),
+          ]);
+        });
+        node.children.forEach(visit);
+      }
+    };
+    visit(tree);
+  };
+}
+
 function Blockquote({ children, ...props }: ComponentPropsWithoutRef<"blockquote">) {
   const text = textFromNode(children);
   const properties = props as Record<string, unknown>;
@@ -99,7 +117,7 @@ export function Markdown({ children }: { children: string }) {
   return (
     <div className="markdown">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath, remarkCallouts]}
+        remarkPlugins={[remarkGfm, remarkMath, remarkCallouts, remarkChatBreaks]}
         rehypePlugins={[[rehypeSanitize, sanitizeSchema], rehypeKatex]}
         components={{
           a: ({ children: linkChildren, ...props }) => (
@@ -107,6 +125,13 @@ export function Markdown({ children }: { children: string }) {
               {linkChildren}
             </a>
           ),
+          input: (props) => <input {...props} disabled />,
+          img: ({ src, alt }) => {
+            const safeSource = typeof src === "string" && src.startsWith("/api/files/") ? src : "";
+            return safeSource
+              ? <img src={safeSource} alt={alt ?? ""} loading="lazy" />
+              : <span className="markdown-image-blocked">[{alt || "remote image blocked"}]</span>;
+          },
           blockquote: Blockquote,
         }}
       >

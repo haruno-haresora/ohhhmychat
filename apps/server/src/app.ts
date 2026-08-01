@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -19,10 +19,13 @@ import type { AuthContext, PublicUser, Role, SessionUser } from "./types.js";
 const usernameSchema = z.string().trim().min(3).max(32).regex(/^[\p{L}\p{N}_.-]+$/u);
 const passwordSchema = z.string().min(8).max(128);
 const uuidSchema = z.string().uuid();
-const roleSchema = z.enum(["root", "admin", "user"]);
+const manageableRoleSchema = z.enum(["admin", "user"]);
 const groupMemberRoleSchema = z.enum(["admin", "member"]);
 const avatarMimeTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
 const maxAvatarBytes = 5 * 1024 * 1024;
+const largeFileThreshold = 2 * 1024 * 1024 * 1024;
+const manyFilesThreshold = 20;
+const moduleTypeSchema = z.enum(["table", "list", "checklist"]);
 const messageObject = z.object({
   kind: z.enum(["text", "markdown", "image", "audio", "file"]).default("text"),
   content: z.string().max(100_000).default(""),
@@ -32,6 +35,21 @@ const messageSchema = messageObject.refine(
   (value) => value.content.length > 0 || value.attachmentHash,
   "消息内容不能为空"
 );
+const moduleActionSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("set_title"), title: z.string().trim().min(1).max(120) }),
+  z.object({ action: z.literal("set_pin"), pinned: z.boolean() }),
+  z.object({ action: z.literal("add_column"), columnId: uuidSchema, label: z.string().trim().min(1).max(80) }),
+  z.object({ action: z.literal("rename_column"), columnId: uuidSchema, label: z.string().trim().min(1).max(80) }),
+  z.object({ action: z.literal("delete_column"), columnId: uuidSchema }),
+  z.object({ action: z.literal("add_row"), rowId: uuidSchema }),
+  z.object({ action: z.literal("delete_row"), rowId: uuidSchema }),
+  z.object({ action: z.literal("set_cell"), rowId: uuidSchema, columnId: uuidSchema, value: z.string().max(20_000) }),
+  z.object({ action: z.literal("add_item"), itemId: uuidSchema, text: z.string().trim().min(1).max(20_000) }),
+  z.object({ action: z.literal("update_item"), itemId: uuidSchema, text: z.string().max(20_000).optional(), checked: z.boolean().optional() }),
+  z.object({ action: z.literal("delete_item"), itemId: uuidSchema })
+]);
+
+type ModuleAction = z.infer<typeof moduleActionSchema>;
 
 type DbRow = Record<string, unknown>;
 type SocketClient = { socket: WebSocket; userUuid: string };
@@ -44,6 +62,154 @@ function now() {
   return new Date().toISOString();
 }
 
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+function loadAuditSecret(dataDir: string) {
+  const secretPath = path.join(dataDir, ".audit-secret");
+  if (fs.existsSync(secretPath)) return fs.readFileSync(secretPath);
+  const secret = randomBytes(32);
+  fs.writeFileSync(secretPath, secret, { mode: 0o600, flag: "wx" });
+  return secret;
+}
+
+function defaultModuleState(type: z.infer<typeof moduleTypeSchema>) {
+  if (type === "table") {
+    return {
+      columns: [
+        { id: randomUUID(), label: "项目" },
+        { id: randomUUID(), label: "状态" }
+      ],
+      rows: [] as Array<{ id: string; cells: Record<string, string> }>
+    };
+  }
+  return { items: [] as Array<{ id: string; text: string; checked?: boolean }> };
+}
+
+type TableState = {
+  columns?: Array<{ id: string; label: string }>;
+  rows?: Array<{ id: string; cells: Record<string, string> }>;
+  items?: Array<{ id: string; text: string; checked?: boolean }>;
+};
+
+function applyModuleAction(
+  moduleType: z.infer<typeof moduleTypeSchema>,
+  currentState: unknown,
+  currentTitle: string,
+  currentPinned: boolean,
+  action: ModuleAction
+) {
+  const state = structuredClone(currentState) as TableState;
+  let title = currentTitle;
+  let pinned = currentPinned;
+  let target = "module";
+  let before: unknown = null;
+  let after: unknown = null;
+
+  if (action.action === "set_title") {
+    before = title;
+    title = action.title;
+    after = title;
+  } else if (action.action === "set_pin") {
+    before = pinned;
+    pinned = action.pinned;
+    after = pinned;
+  } else if (moduleType === "table") {
+    const columns = state.columns ?? [];
+    const rows = state.rows ?? [];
+    if (action.action === "add_column") {
+      if (columns.some((column) => column.id === action.columnId)) throw new AppError(409, "COLUMN_EXISTS", "列已存在");
+      if (columns.length >= 100) throw new AppError(409, "COLUMN_LIMIT", "表格最多 100 列");
+      const column = { id: action.columnId, label: action.label };
+      columns.push(column);
+      target = `column:${action.columnId}`;
+      after = column;
+    } else if (action.action === "rename_column") {
+      const column = columns.find((item) => item.id === action.columnId);
+      if (!column) throw new AppError(404, "COLUMN_NOT_FOUND", "列不存在");
+      target = `column:${action.columnId}`;
+      before = column.label;
+      column.label = action.label;
+      after = column.label;
+    } else if (action.action === "delete_column") {
+      const index = columns.findIndex((item) => item.id === action.columnId);
+      if (index < 0) throw new AppError(404, "COLUMN_NOT_FOUND", "列不存在");
+      target = `column:${action.columnId}`;
+      before = columns[index];
+      columns.splice(index, 1);
+      for (const row of rows) delete row.cells[action.columnId];
+    } else if (action.action === "add_row") {
+      if (rows.some((row) => row.id === action.rowId)) throw new AppError(409, "ROW_EXISTS", "行已存在");
+      if (rows.length >= 10_000) throw new AppError(409, "ROW_LIMIT", "表格最多 10000 行");
+      const row = { id: action.rowId, cells: {} };
+      rows.push(row);
+      target = `row:${action.rowId}`;
+      after = row;
+    } else if (action.action === "delete_row") {
+      const index = rows.findIndex((row) => row.id === action.rowId);
+      if (index < 0) throw new AppError(404, "ROW_NOT_FOUND", "行不存在");
+      target = `row:${action.rowId}`;
+      before = rows[index];
+      rows.splice(index, 1);
+    } else if (action.action === "set_cell") {
+      if (!columns.some((column) => column.id === action.columnId)) throw new AppError(404, "COLUMN_NOT_FOUND", "列不存在");
+      const row = rows.find((item) => item.id === action.rowId);
+      if (!row) throw new AppError(404, "ROW_NOT_FOUND", "行不存在");
+      target = `cell:${action.rowId}:${action.columnId}`;
+      before = row.cells[action.columnId] ?? "";
+      row.cells[action.columnId] = action.value;
+      after = action.value;
+    } else {
+      throw new AppError(400, "INVALID_MODULE_ACTION", "此操作不适用于表格");
+    }
+    state.columns = columns;
+    state.rows = rows;
+  } else {
+    const items = state.items ?? [];
+    if (action.action === "add_item") {
+      if (items.some((item) => item.id === action.itemId)) throw new AppError(409, "ITEM_EXISTS", "项目已存在");
+      if (items.length >= 10_000) throw new AppError(409, "ITEM_LIMIT", "清单最多 10000 项");
+      const item = { id: action.itemId, text: action.text, ...(moduleType === "checklist" ? { checked: false } : {}) };
+      items.push(item);
+      target = `item:${action.itemId}`;
+      after = item;
+    } else if (action.action === "update_item") {
+      if (action.text === undefined && action.checked === undefined) {
+        throw new AppError(400, "EMPTY_MODULE_CHANGE", "至少提供一个修改项");
+      }
+      const item = items.find((candidate) => candidate.id === action.itemId);
+      if (!item) throw new AppError(404, "ITEM_NOT_FOUND", "项目不存在");
+      target = `item:${action.itemId}`;
+      before = { ...item };
+      if (action.text !== undefined) item.text = action.text;
+      if (action.checked !== undefined) {
+        if (moduleType !== "checklist") throw new AppError(400, "INVALID_MODULE_ACTION", "只有 Checklist 可以确认完成状态");
+        item.checked = action.checked;
+      }
+      after = { ...item };
+    } else if (action.action === "delete_item") {
+      const index = items.findIndex((item) => item.id === action.itemId);
+      if (index < 0) throw new AppError(404, "ITEM_NOT_FOUND", "项目不存在");
+      target = `item:${action.itemId}`;
+      before = items[index];
+      items.splice(index, 1);
+    } else {
+      throw new AppError(400, "INVALID_MODULE_ACTION", "此操作不适用于清单");
+    }
+    state.items = items;
+  }
+
+  return { state, title, pinned, target, before, after };
+}
+
 function publicUser(row: DbRow): PublicUser {
   const userUuid = String(row.uuid);
   const avatarHash = row.avatar_hash ? String(row.avatar_hash) : "";
@@ -53,6 +219,9 @@ function publicUser(row: DbRow): PublicUser {
     displayName: String(row.display_name),
     bio: String(row.bio ?? ""),
     role: String(row.role) as Role,
+    status: (row.status ? String(row.status) : "active") as "active" | "deleted",
+    allowLargeFiles: Boolean(row.allow_large_files ?? (row.role === "root" ? 1 : 0)),
+    allowManyFiles: Boolean(row.allow_many_files ?? (row.role === "root" ? 1 : 0)),
     ...(avatarHash ? { avatarUrl: `/api/users/${userUuid}/avatar?v=${avatarHash}` } : {}),
     createdAt: String(row.created_at)
   };
@@ -90,15 +259,22 @@ function isUniqueConstraint(error: unknown) {
 export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<FastifyInstance> {
   const config = { ...loadConfig(), ...overrides };
   const manager = new WorkspaceManager(config.dataDir);
+  const auditSecret = loadAuditSecret(config.dataDir);
   const clients = new Set<SocketClient>();
-  const app = Fastify({ logger: process.env.NODE_ENV !== "test" });
+  if (Boolean(config.tlsCertPath) !== Boolean(config.tlsKeyPath)) {
+    throw new Error("OMC_TLS_CERT and OMC_TLS_KEY must be configured together");
+  }
+  const tls = config.tlsCertPath && config.tlsKeyPath
+    ? { cert: fs.readFileSync(config.tlsCertPath), key: fs.readFileSync(config.tlsKeyPath) }
+    : undefined;
+  const app = Fastify({ logger: process.env.NODE_ENV !== "test", ...(tls ? { https: tls } : {}) });
 
   await app.register(cookie);
   if (config.corsOrigins !== false) {
     await app.register(cors, {
       origin: config.corsOrigins,
       credentials: true,
-      methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"]
+      methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
     });
   }
   await app.register(multipart, {
@@ -118,7 +294,7 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
     const row = manager.db.prepare(`
       SELECT u.*, s.expires_at, s.fingerprint_hash
       FROM sessions s JOIN users u ON u.uuid = s.user_uuid
-      WHERE s.token_hash = ? AND s.expires_at > ?
+      WHERE s.token_hash = ? AND s.expires_at > ? AND u.status = 'active'
     `).get(tokenHash, now()) as DbRow | undefined;
     if (!row) throw new AppError(401, "INVALID_SESSION", "登录已失效");
     if (String(row.fingerprint_hash) !== fingerprint(request)) {
@@ -226,6 +402,68 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
     broadcastToUsers(members.map((member) => member.user_uuid), "message.created", message);
   };
 
+  const auditHash = (entry: {
+    moduleUuid: string;
+    revision: number;
+    actorUuid: string | null;
+    operation: string;
+    target: string;
+    before: unknown;
+    after: unknown;
+    prevHash: string;
+    createdAt: string;
+  }) => createHmac("sha256", auditSecret).update(stableJson(entry)).digest("hex");
+
+  const verifyModuleChain = (moduleUuid: string, expectedHead?: string) => {
+    const changes = manager.db.prepare(`
+      SELECT * FROM collaboration_changes WHERE module_uuid = ? ORDER BY revision ASC
+    `).all(moduleUuid) as DbRow[];
+    let previous = "0".repeat(64);
+    for (const row of changes) {
+      if (String(row.prev_hash) !== previous) return false;
+      const calculated = auditHash({
+        moduleUuid,
+        revision: Number(row.revision),
+        actorUuid: row.actor_uuid ? String(row.actor_uuid) : null,
+        operation: String(row.operation),
+        target: String(row.target),
+        before: JSON.parse(String(row.before_json)),
+        after: JSON.parse(String(row.after_json)),
+        prevHash: previous,
+        createdAt: String(row.created_at)
+      });
+      if (calculated !== String(row.entry_hash)) return false;
+      previous = calculated;
+    }
+    return changes.length > 0 && (!expectedHead || previous === expectedHead);
+  };
+
+  const serializeModule = (row: DbRow) => ({
+    id: String(row.uuid),
+    conversationId: String(row.conversation_uuid),
+    type: String(row.module_type),
+    title: String(row.title),
+    state: JSON.parse(String(row.state_json)),
+    revision: Number(row.revision),
+    headHash: String(row.head_hash),
+    pinned: Boolean(row.pinned),
+    createdBy: row.created_by ? String(row.created_by) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+    chainValid: verifyModuleChain(String(row.uuid), String(row.head_hash))
+  });
+
+  const broadcastModule = (conversationUuid: string, moduleUuid: string, operation: string) => {
+    const members = manager.db.prepare(
+      "SELECT user_uuid FROM conversation_members WHERE conversation_uuid = ?"
+    ).all(conversationUuid) as Array<{ user_uuid: string }>;
+    broadcastToUsers(members.map((member) => member.user_uuid), "module.changed", {
+      conversationUuid,
+      moduleUuid,
+      operation
+    });
+  };
+
   const createMessage = (conversationUuid: string, senderUuid: string, input: z.infer<typeof messageSchema>) => {
     requireMember(conversationUuid, senderUuid);
     if (input.attachmentHash) {
@@ -281,9 +519,21 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
         const count = Number((manager.db.prepare("SELECT count(*) AS count FROM users").get() as { count: number }).count);
         role = count === 0 ? "root" : "user";
         manager.db.prepare(`
-          INSERT INTO users(uuid, username, password_hash, display_name, bio, role, created_at, updated_at)
-          VALUES (?, ?, ?, ?, '', ?, ?, ?)
-        `).run(uuid, body.username, passwordHash, body.displayName ?? body.username, role, createdAt, createdAt);
+          INSERT INTO users(
+            uuid, username, password_hash, display_name, bio, role,
+            allow_large_files, allow_many_files, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?)
+        `).run(
+          uuid,
+          body.username,
+          passwordHash,
+          body.displayName ?? body.username,
+          role,
+          role === "root" ? 1 : 0,
+          role === "root" ? 1 : 0,
+          createdAt,
+          createdAt
+        );
       })();
     } catch (error) {
       if (isUniqueConstraint(error)) throw new AppError(409, "USERNAME_TAKEN", "用户名已被使用");
@@ -305,7 +555,9 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
 
   app.post("/api/auth/login", async (request, reply) => {
     const body = z.object({ username: usernameSchema, password: z.string().min(1).max(128) }).parse(request.body);
-    const row = manager.db.prepare("SELECT * FROM users WHERE username = ? COLLATE NOCASE").get(body.username) as DbRow | undefined;
+    const row = manager.db.prepare(
+      "SELECT * FROM users WHERE username = ? COLLATE NOCASE AND status = 'active'"
+    ).get(body.username) as DbRow | undefined;
     if (!row || !await bcrypt.compare(body.password, String(row.password_hash))) {
       throw new AppError(401, "INVALID_CREDENTIALS", "用户名或密码错误");
     }
@@ -828,8 +1080,242 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
     return reply.code(201).send({ data: { message: createMessage(id, auth.user.uuid, input) } });
   });
 
+  app.get("/api/conversations/:id/modules", async (request) => {
+    const auth = authenticate(request);
+    const { id } = z.object({ id: uuidSchema }).parse(request.params);
+    requireMember(id, auth.user.uuid);
+    const rows = manager.db.prepare(`
+      SELECT * FROM collaboration_modules
+      WHERE conversation_uuid = ? AND archived_at IS NULL
+      ORDER BY pinned DESC, created_at ASC
+    `).all(id) as DbRow[];
+    return { data: { modules: rows.map(serializeModule) } };
+  });
+
+  app.post("/api/conversations/:id/modules", async (request, reply) => {
+    const auth = authenticate(request);
+    const { id } = z.object({ id: uuidSchema }).parse(request.params);
+    const body = z.object({
+      type: moduleTypeSchema,
+      title: z.string().trim().min(1).max(120),
+      pinned: z.boolean().default(true)
+    }).parse(request.body);
+    requireMember(id, auth.user.uuid);
+    const conversation = manager.db.prepare("SELECT kind FROM conversations WHERE uuid = ?").get(id) as DbRow | undefined;
+    if (!conversation || conversation.kind !== "group") {
+      throw new AppError(400, "GROUP_MODULES_ONLY", "协作模块仅可添加到群聊");
+    }
+    const moduleUuid = randomUUID();
+    const createdAt = now();
+    const state = defaultModuleState(body.type);
+    const prevHash = "0".repeat(64);
+    const after = { type: body.type, title: body.title, state, pinned: body.pinned };
+    const entryHash = auditHash({
+      moduleUuid,
+      revision: 1,
+      actorUuid: auth.user.uuid,
+      operation: "module.create",
+      target: "module",
+      before: null,
+      after,
+      prevHash,
+      createdAt
+    });
+    const changeUuid = randomUUID();
+    manager.db.transaction(() => {
+      manager.db.prepare(`
+        INSERT INTO collaboration_modules(
+          uuid, conversation_uuid, module_type, title, state_json, revision, head_hash,
+          pinned, created_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+      `).run(
+        moduleUuid, id, body.type, body.title, stableJson(state), entryHash,
+        body.pinned ? 1 : 0, auth.user.uuid, createdAt, createdAt
+      );
+      manager.db.prepare(`
+        INSERT INTO collaboration_changes(
+          uuid, module_uuid, revision, actor_uuid, operation, target,
+          before_json, after_json, prev_hash, entry_hash, created_at
+        ) VALUES (?, ?, 1, ?, 'module.create', 'module', ?, ?, ?, ?, ?)
+      `).run(changeUuid, moduleUuid, auth.user.uuid, "null", stableJson(after), prevHash, entryHash, createdAt);
+    })();
+    const row = manager.db.prepare("SELECT * FROM collaboration_modules WHERE uuid = ?").get(moduleUuid) as DbRow;
+    broadcastModule(id, moduleUuid, "module.create");
+    return reply.code(201).send({ data: { module: serializeModule(row) } });
+  });
+
+  app.post("/api/conversations/:conversationId/modules/:moduleId/changes", async (request) => {
+    const auth = authenticate(request);
+    const { conversationId, moduleId } = z.object({
+      conversationId: uuidSchema,
+      moduleId: uuidSchema
+    }).parse(request.params);
+    const body = z.object({
+      expectedRevision: z.number().int().min(1),
+      change: moduleActionSchema
+    }).parse(request.body);
+    requireMember(conversationId, auth.user.uuid);
+    const row = manager.db.prepare(`
+      SELECT * FROM collaboration_modules
+      WHERE uuid = ? AND conversation_uuid = ? AND archived_at IS NULL
+    `).get(moduleId, conversationId) as DbRow | undefined;
+    if (!row) throw new AppError(404, "MODULE_NOT_FOUND", "协作模块不存在");
+    if (Number(row.revision) !== body.expectedRevision) {
+      throw new AppError(409, "MODULE_REVISION_CONFLICT", "内容已被其他成员修改，请刷新后重试");
+    }
+    if (!verifyModuleChain(moduleId, String(row.head_hash))) {
+      throw new AppError(409, "AUDIT_CHAIN_INVALID", "审计链校验失败，模块已锁定为只读");
+    }
+    const changed = applyModuleAction(
+      moduleTypeSchema.parse(row.module_type),
+      JSON.parse(String(row.state_json)),
+      String(row.title),
+      Boolean(row.pinned),
+      body.change
+    );
+    const revision = Number(row.revision) + 1;
+    const createdAt = now();
+    const prevHash = String(row.head_hash);
+    const entryHash = auditHash({
+      moduleUuid: moduleId,
+      revision,
+      actorUuid: auth.user.uuid,
+      operation: body.change.action,
+      target: changed.target,
+      before: changed.before,
+      after: changed.after,
+      prevHash,
+      createdAt
+    });
+    manager.db.transaction(() => {
+      const update = manager.db.prepare(`
+        UPDATE collaboration_modules
+        SET title = ?, state_json = ?, pinned = ?, revision = ?, head_hash = ?, updated_at = ?
+        WHERE uuid = ? AND revision = ?
+      `).run(
+        changed.title, stableJson(changed.state), changed.pinned ? 1 : 0,
+        revision, entryHash, createdAt, moduleId, body.expectedRevision
+      );
+      if (!update.changes) throw new AppError(409, "MODULE_REVISION_CONFLICT", "内容已被其他成员修改，请刷新后重试");
+      manager.db.prepare(`
+        INSERT INTO collaboration_changes(
+          uuid, module_uuid, revision, actor_uuid, operation, target,
+          before_json, after_json, prev_hash, entry_hash, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        randomUUID(), moduleId, revision, auth.user.uuid, body.change.action, changed.target,
+        stableJson(changed.before), stableJson(changed.after), prevHash, entryHash, createdAt
+      );
+    })();
+    const updated = manager.db.prepare("SELECT * FROM collaboration_modules WHERE uuid = ?").get(moduleId) as DbRow;
+    broadcastModule(conversationId, moduleId, body.change.action);
+    return { data: { module: serializeModule(updated) } };
+  });
+
+  app.get("/api/conversations/:conversationId/modules/:moduleId/history", async (request) => {
+    const auth = authenticate(request);
+    const { conversationId, moduleId } = z.object({
+      conversationId: uuidSchema,
+      moduleId: uuidSchema
+    }).parse(request.params);
+    const { target } = z.object({ target: z.string().max(200).optional() }).parse(request.query);
+    requireMember(conversationId, auth.user.uuid);
+    const moduleRow = manager.db.prepare(`
+      SELECT * FROM collaboration_modules WHERE uuid = ? AND conversation_uuid = ?
+    `).get(moduleId, conversationId) as DbRow | undefined;
+    if (!moduleRow) throw new AppError(404, "MODULE_NOT_FOUND", "协作模块不存在");
+    const rows = manager.db.prepare(`
+      SELECT cc.*, u.username, u.display_name
+      FROM collaboration_changes cc
+      LEFT JOIN users u ON u.uuid = cc.actor_uuid
+      WHERE cc.module_uuid = ? AND (? IS NULL OR cc.target = ?)
+      ORDER BY cc.revision DESC LIMIT 200
+    `).all(moduleId, target ?? null, target ?? null) as DbRow[];
+    return {
+      data: {
+        chainValid: verifyModuleChain(moduleId, String(moduleRow.head_hash)),
+        changes: rows.map((change) => ({
+          id: String(change.uuid),
+          revision: Number(change.revision),
+          actor: change.actor_uuid ? {
+            id: String(change.actor_uuid),
+            username: String(change.username ?? "deleted"),
+            displayName: String(change.display_name ?? "Deleted user")
+          } : null,
+          operation: String(change.operation),
+          target: String(change.target),
+          before: JSON.parse(String(change.before_json)),
+          after: JSON.parse(String(change.after_json)),
+          prevHash: String(change.prev_hash),
+          hash: String(change.entry_hash),
+          createdAt: String(change.created_at)
+        }))
+      }
+    };
+  });
+
+  app.delete("/api/conversations/:conversationId/modules/:moduleId", async (request, reply) => {
+    const auth = authenticate(request);
+    const { conversationId, moduleId } = z.object({
+      conversationId: uuidSchema,
+      moduleId: uuidSchema
+    }).parse(request.params);
+    requireMember(conversationId, auth.user.uuid);
+    const row = manager.db.prepare(`
+      SELECT * FROM collaboration_modules
+      WHERE uuid = ? AND conversation_uuid = ? AND archived_at IS NULL
+    `).get(moduleId, conversationId) as DbRow | undefined;
+    if (!row) throw new AppError(404, "MODULE_NOT_FOUND", "协作模块不存在");
+    if (!verifyModuleChain(moduleId, String(row.head_hash))) {
+      throw new AppError(409, "AUDIT_CHAIN_INVALID", "审计链校验失败，不能归档模块");
+    }
+    const revision = Number(row.revision) + 1;
+    const createdAt = now();
+    const prevHash = String(row.head_hash);
+    const entryHash = auditHash({
+      moduleUuid: moduleId,
+      revision,
+      actorUuid: auth.user.uuid,
+      operation: "module.archive",
+      target: "module",
+      before: { archived: false },
+      after: { archived: true },
+      prevHash,
+      createdAt
+    });
+    manager.db.transaction(() => {
+      manager.db.prepare(`
+        UPDATE collaboration_modules
+        SET archived_at = ?, pinned = 0, revision = ?, head_hash = ?, updated_at = ?
+        WHERE uuid = ?
+      `).run(createdAt, revision, entryHash, createdAt, moduleId);
+      manager.db.prepare(`
+        INSERT INTO collaboration_changes(
+          uuid, module_uuid, revision, actor_uuid, operation, target,
+          before_json, after_json, prev_hash, entry_hash, created_at
+        ) VALUES (?, ?, ?, ?, 'module.archive', 'module', ?, ?, ?, ?, ?)
+      `).run(
+        randomUUID(), moduleId, revision, auth.user.uuid,
+        stableJson({ archived: false }), stableJson({ archived: true }), prevHash, entryHash, createdAt
+      );
+    })();
+    broadcastModule(conversationId, moduleId, "module.archive");
+    return reply.code(204).send();
+  });
+
   app.post("/api/files", async (request, reply) => {
     const auth = authenticate(request);
+    const declaredSize = Number(request.headers["x-file-size"] ?? 0);
+    const batchCount = Number(request.headers["x-upload-batch-count"] ?? 1);
+    if (!Number.isSafeInteger(batchCount) || batchCount < 1 || batchCount > 500) {
+      throw new AppError(400, "INVALID_BATCH_COUNT", "文件批次数量无效");
+    }
+    if (batchCount > manyFilesThreshold && !auth.user.allowManyFiles) {
+      throw new AppError(403, "MANY_FILES_PERMISSION_REQUIRED", "一次发送超过 20 个文件需要管理员授权");
+    }
+    if (Number.isFinite(declaredSize) && declaredSize > largeFileThreshold && !auth.user.allowLargeFiles) {
+      throw new AppError(403, "LARGE_FILE_PERMISSION_REQUIRED", "超过 2 GiB 的文件需要管理员授权");
+    }
     const part = await request.file();
     if (!part) throw new AppError(400, "FILE_REQUIRED", "请选择文件");
     const temporary = path.join(config.dataDir, `.upload-${randomUUID()}`);
@@ -839,6 +1325,9 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
     part.file.on("data", (chunk: Buffer) => {
       digest.update(chunk);
       size += chunk.length;
+      if (size > largeFileThreshold && !auth.user.allowLargeFiles) {
+        part.file.destroy(new AppError(403, "LARGE_FILE_PERMISSION_REQUIRED", "超过 2 GiB 的文件需要管理员授权"));
+      }
     });
     try {
       await pipeline(part.file, sink);
@@ -894,6 +1383,8 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
     const safeName = String(attachment.filename).replace(/["\r\n]/g, "_");
     reply.header("Content-Type", String(attachment.mime_type));
     reply.header("Content-Length", String(attachment.size));
+    reply.header("X-Content-Type-Options", "nosniff");
+    reply.header("Content-Security-Policy", "default-src 'none'; sandbox");
     reply.header("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(safeName)}`);
     return reply.send(fs.createReadStream(filename));
   });
@@ -933,22 +1424,116 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
     return { data: { users: users.map(publicUser) } };
   });
 
+  app.post("/api/admin/users/batch", async (request, reply) => {
+    const auth = requireRole(request, ["root", "admin"]);
+    const body = z.object({
+      users: z.array(z.object({
+        username: usernameSchema,
+        password: passwordSchema,
+        displayName: z.string().trim().min(1).max(64).optional(),
+        role: manageableRoleSchema.default("user"),
+        allowLargeFiles: z.boolean().default(false),
+        allowManyFiles: z.boolean().default(false)
+      })).min(1).max(200)
+    }).parse(request.body);
+    const normalized = body.users.map((user) => user.username.toLocaleLowerCase());
+    if (new Set(normalized).size !== normalized.length) {
+      throw new AppError(409, "DUPLICATE_BATCH_USERNAME", "批量用户中包含重复用户名");
+    }
+    if (auth.user.role !== "root" && body.users.some((user) => user.role !== "user")) {
+      throw new AppError(403, "ADMIN_CREATE_FORBIDDEN", "只有 root 可以创建 admin 账户");
+    }
+    const passwordHashes = await Promise.all(body.users.map((user) => bcrypt.hash(user.password, 12)));
+    const createdAt = now();
+    const createdIds: string[] = [];
+    try {
+      manager.db.transaction(() => {
+        const insert = manager.db.prepare(`
+          INSERT INTO users(
+            uuid, username, password_hash, display_name, bio, role,
+            allow_large_files, allow_many_files, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?)
+        `);
+        body.users.forEach((user, index) => {
+          const uuid = randomUUID();
+          createdIds.push(uuid);
+          insert.run(
+            uuid,
+            user.username,
+            passwordHashes[index],
+            user.displayName ?? user.username,
+            user.role,
+            user.allowLargeFiles ? 1 : 0,
+            user.allowManyFiles ? 1 : 0,
+            createdAt,
+            createdAt
+          );
+        });
+      })();
+    } catch (error) {
+      if (isUniqueConstraint(error)) throw new AppError(409, "USERNAME_TAKEN", "一个或多个用户名已被使用");
+      throw error;
+    }
+    const placeholders = createdIds.map(() => "?").join(",");
+    const users = manager.db.prepare(
+      `SELECT * FROM users WHERE uuid IN (${placeholders}) ORDER BY created_at ASC, username ASC`
+    ).all(...createdIds) as DbRow[];
+    return reply.code(201).send({ data: { users: users.map(publicUser) } });
+  });
+
   app.patch("/api/admin/users/:id/role", async (request) => {
     const auth = requireRole(request, ["root"]);
     const { id } = z.object({ id: uuidSchema }).parse(request.params);
-    const { role } = z.object({ role: roleSchema }).parse(request.body);
+    const { role } = z.object({ role: manageableRoleSchema }).parse(request.body);
     const target = manager.db.prepare("SELECT * FROM users WHERE uuid = ?").get(id) as DbRow | undefined;
     if (!target) throw new AppError(404, "USER_NOT_FOUND", "未找到用户");
-    if (target.role === "root" && role !== "root") {
-      const roots = Number((manager.db.prepare("SELECT count(*) AS count FROM users WHERE role = 'root'").get() as { count: number }).count);
-      if (roots <= 1) throw new AppError(409, "LAST_ROOT", "不能移除最后一个 root");
-    }
-    if (id === auth.user.uuid && role !== "root") {
-      throw new AppError(409, "SELF_DEMOTION", "不能降低自己的 root 权限");
+    if (target.role === "root" || id === auth.user.uuid) {
+      throw new AppError(409, "ROOT_IMMUTABLE", "唯一 root 不能被降级或修改");
     }
     manager.db.prepare("UPDATE users SET role = ?, updated_at = ? WHERE uuid = ?").run(role, now(), id);
     const updated = manager.db.prepare("SELECT * FROM users WHERE uuid = ?").get(id) as DbRow;
     return { data: { user: publicUser(updated) } };
+  });
+
+  app.patch("/api/admin/users/:id/permissions", async (request) => {
+    const auth = requireRole(request, ["root", "admin"]);
+    const { id } = z.object({ id: uuidSchema }).parse(request.params);
+    const body = z.object({
+      allowLargeFiles: z.boolean(),
+      allowManyFiles: z.boolean()
+    }).parse(request.body);
+    const target = manager.db.prepare("SELECT * FROM users WHERE uuid = ?").get(id) as DbRow | undefined;
+    if (!target) throw new AppError(404, "USER_NOT_FOUND", "未找到用户");
+    if (target.role === "root") throw new AppError(409, "ROOT_IMMUTABLE", "root 始终拥有文件发送权限");
+    if (auth.user.role === "admin" && target.role !== "user") {
+      throw new AppError(403, "USER_MANAGE_FORBIDDEN", "admin 只能管理普通用户");
+    }
+    manager.db.prepare(`
+      UPDATE users SET allow_large_files = ?, allow_many_files = ?, updated_at = ? WHERE uuid = ?
+    `).run(body.allowLargeFiles ? 1 : 0, body.allowManyFiles ? 1 : 0, now(), id);
+    const updated = manager.db.prepare("SELECT * FROM users WHERE uuid = ?").get(id) as DbRow;
+    return { data: { user: publicUser(updated) } };
+  });
+
+  app.delete("/api/admin/users/:id", async (request, reply) => {
+    const auth = requireRole(request, ["root", "admin"]);
+    const { id } = z.object({ id: uuidSchema }).parse(request.params);
+    const target = manager.db.prepare("SELECT * FROM users WHERE uuid = ?").get(id) as DbRow | undefined;
+    if (!target) throw new AppError(404, "USER_NOT_FOUND", "未找到用户");
+    if (target.role === "root" || id === auth.user.uuid) {
+      throw new AppError(409, "ROOT_IMMUTABLE", "唯一 root 账户不能删除");
+    }
+    if (auth.user.role === "admin" && target.role !== "user") {
+      throw new AppError(403, "USER_DELETE_FORBIDDEN", "admin 只能删除普通用户");
+    }
+    manager.db.transaction(() => {
+      manager.db.prepare("UPDATE users SET status = 'deleted', updated_at = ? WHERE uuid = ?").run(now(), id);
+      manager.db.prepare("DELETE FROM sessions WHERE user_uuid = ?").run(id);
+    })();
+    for (const client of clients) {
+      if (client.userUuid === id) client.socket.close(1008, "Account deleted");
+    }
+    return reply.code(204).send();
   });
 
   app.post("/api/admin/users/:id/password", async (request) => {
@@ -967,6 +1552,120 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
       manager.db.prepare("DELETE FROM sessions WHERE user_uuid = ?").run(id);
     })();
     return { data: { success: true, sessionsRevoked: true } };
+  });
+
+  const serializeUserGroup = (row: DbRow) => {
+    const members = manager.db.prepare(`
+      SELECT u.* FROM user_group_members ugm
+      JOIN users u ON u.uuid = ugm.user_uuid
+      WHERE ugm.group_uuid = ? ORDER BY u.display_name COLLATE NOCASE, u.username COLLATE NOCASE
+    `).all(row.uuid) as DbRow[];
+    return {
+      id: String(row.uuid),
+      name: String(row.name),
+      description: String(row.description ?? ""),
+      members: members.map(publicUser),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at)
+    };
+  };
+
+  app.get("/api/admin/user-groups", async (request) => {
+    requireRole(request, ["root", "admin"]);
+    const groups = manager.db.prepare("SELECT * FROM user_groups ORDER BY name COLLATE NOCASE").all() as DbRow[];
+    return { data: { groups: groups.map(serializeUserGroup) } };
+  });
+
+  app.post("/api/admin/user-groups", async (request, reply) => {
+    const auth = requireRole(request, ["root", "admin"]);
+    const body = z.object({
+      name: z.string().trim().min(1).max(80),
+      description: z.string().trim().max(500).default(""),
+      memberIds: z.array(uuidSchema).max(500).default([])
+    }).parse(request.body);
+    const memberIds = [...new Set(body.memberIds)];
+    if (memberIds.length) {
+      const placeholders = memberIds.map(() => "?").join(",");
+      const count = Number((manager.db.prepare(
+        `SELECT count(*) AS count FROM users WHERE status = 'active' AND uuid IN (${placeholders})`
+      ).get(...memberIds) as { count: number }).count);
+      if (count !== memberIds.length) throw new AppError(400, "INVALID_GROUP_MEMBERS", "用户组包含无效成员");
+    }
+    const id = randomUUID();
+    const createdAt = now();
+    try {
+      manager.db.transaction(() => {
+        manager.db.prepare(`
+          INSERT INTO user_groups(uuid, name, description, created_by, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(id, body.name, body.description, auth.user.uuid, createdAt, createdAt);
+        const insert = manager.db.prepare(`
+          INSERT INTO user_group_members(group_uuid, user_uuid, added_by, added_at) VALUES (?, ?, ?, ?)
+        `);
+        for (const memberId of memberIds) insert.run(id, memberId, auth.user.uuid, createdAt);
+      })();
+    } catch (error) {
+      if (isUniqueConstraint(error)) throw new AppError(409, "USER_GROUP_EXISTS", "用户组名称已存在");
+      throw error;
+    }
+    const group = manager.db.prepare("SELECT * FROM user_groups WHERE uuid = ?").get(id) as DbRow;
+    return reply.code(201).send({ data: { group: serializeUserGroup(group) } });
+  });
+
+  app.patch("/api/admin/user-groups/:id", async (request) => {
+    requireRole(request, ["root", "admin"]);
+    const { id } = z.object({ id: uuidSchema }).parse(request.params);
+    const body = z.object({
+      name: z.string().trim().min(1).max(80).optional(),
+      description: z.string().trim().max(500).optional()
+    }).refine((value) => Object.keys(value).length > 0, "至少提供一个修改项").parse(request.body);
+    const existing = manager.db.prepare("SELECT * FROM user_groups WHERE uuid = ?").get(id) as DbRow | undefined;
+    if (!existing) throw new AppError(404, "USER_GROUP_NOT_FOUND", "用户组不存在");
+    try {
+      manager.db.prepare(`
+        UPDATE user_groups SET name = ?, description = ?, updated_at = ? WHERE uuid = ?
+      `).run(body.name ?? existing.name, body.description ?? existing.description, now(), id);
+    } catch (error) {
+      if (isUniqueConstraint(error)) throw new AppError(409, "USER_GROUP_EXISTS", "用户组名称已存在");
+      throw error;
+    }
+    const updated = manager.db.prepare("SELECT * FROM user_groups WHERE uuid = ?").get(id) as DbRow;
+    return { data: { group: serializeUserGroup(updated) } };
+  });
+
+  app.put("/api/admin/user-groups/:id/members", async (request) => {
+    const auth = requireRole(request, ["root", "admin"]);
+    const { id } = z.object({ id: uuidSchema }).parse(request.params);
+    const { memberIds: rawMemberIds } = z.object({ memberIds: z.array(uuidSchema).max(500) }).parse(request.body);
+    const memberIds = [...new Set(rawMemberIds)];
+    const group = manager.db.prepare("SELECT * FROM user_groups WHERE uuid = ?").get(id) as DbRow | undefined;
+    if (!group) throw new AppError(404, "USER_GROUP_NOT_FOUND", "用户组不存在");
+    if (memberIds.length) {
+      const placeholders = memberIds.map(() => "?").join(",");
+      const count = Number((manager.db.prepare(
+        `SELECT count(*) AS count FROM users WHERE status = 'active' AND uuid IN (${placeholders})`
+      ).get(...memberIds) as { count: number }).count);
+      if (count !== memberIds.length) throw new AppError(400, "INVALID_GROUP_MEMBERS", "用户组包含无效成员");
+    }
+    const updatedAt = now();
+    manager.db.transaction(() => {
+      manager.db.prepare("DELETE FROM user_group_members WHERE group_uuid = ?").run(id);
+      const insert = manager.db.prepare(`
+        INSERT INTO user_group_members(group_uuid, user_uuid, added_by, added_at) VALUES (?, ?, ?, ?)
+      `);
+      for (const memberId of memberIds) insert.run(id, memberId, auth.user.uuid, updatedAt);
+      manager.db.prepare("UPDATE user_groups SET updated_at = ? WHERE uuid = ?").run(updatedAt, id);
+    })();
+    const updated = manager.db.prepare("SELECT * FROM user_groups WHERE uuid = ?").get(id) as DbRow;
+    return { data: { group: serializeUserGroup(updated) } };
+  });
+
+  app.delete("/api/admin/user-groups/:id", async (request, reply) => {
+    requireRole(request, ["root", "admin"]);
+    const { id } = z.object({ id: uuidSchema }).parse(request.params);
+    const result = manager.db.prepare("DELETE FROM user_groups WHERE uuid = ?").run(id);
+    if (!result.changes) throw new AppError(404, "USER_GROUP_NOT_FOUND", "用户组不存在");
+    return reply.code(204).send();
   });
 
   app.post("/api/admin/groups", async (request, reply) => {

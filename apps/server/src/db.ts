@@ -116,6 +116,73 @@ const MIGRATIONS = [
     );
   CREATE INDEX IF NOT EXISTS conversation_members_role_idx
     ON conversation_members(conversation_uuid, member_role);
+  `,
+  `
+  ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'
+    CHECK (status IN ('active', 'deleted'));
+  ALTER TABLE users ADD COLUMN allow_large_files INTEGER NOT NULL DEFAULT 0
+    CHECK (allow_large_files IN (0, 1));
+  ALTER TABLE users ADD COLUMN allow_many_files INTEGER NOT NULL DEFAULT 0
+    CHECK (allow_many_files IN (0, 1));
+
+  UPDATE users SET role = 'admin'
+    WHERE role = 'root'
+      AND uuid NOT IN (
+        SELECT uuid FROM users WHERE role = 'root' ORDER BY created_at ASC, uuid ASC LIMIT 1
+      );
+  UPDATE users SET allow_large_files = 1, allow_many_files = 1 WHERE role = 'root';
+  CREATE UNIQUE INDEX IF NOT EXISTS users_single_root_idx ON users(role) WHERE role = 'root';
+
+  CREATE TABLE IF NOT EXISTS user_groups (
+    uuid TEXT PRIMARY KEY,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    created_by TEXT REFERENCES users(uuid) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS user_group_members (
+    group_uuid TEXT NOT NULL REFERENCES user_groups(uuid) ON DELETE CASCADE,
+    user_uuid TEXT NOT NULL REFERENCES users(uuid) ON DELETE CASCADE,
+    added_by TEXT REFERENCES users(uuid) ON DELETE SET NULL,
+    added_at TEXT NOT NULL,
+    PRIMARY KEY(group_uuid, user_uuid)
+  );
+  CREATE INDEX IF NOT EXISTS user_group_members_user_idx ON user_group_members(user_uuid, group_uuid);
+
+  CREATE TABLE IF NOT EXISTS collaboration_modules (
+    uuid TEXT PRIMARY KEY,
+    conversation_uuid TEXT NOT NULL REFERENCES conversations(uuid) ON DELETE CASCADE,
+    module_type TEXT NOT NULL CHECK (module_type IN ('table', 'list', 'checklist')),
+    title TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    head_hash TEXT NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 1 CHECK (pinned IN (0, 1)),
+    created_by TEXT REFERENCES users(uuid) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    archived_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS collaboration_modules_conversation_idx
+    ON collaboration_modules(conversation_uuid, pinned DESC, created_at ASC);
+  CREATE TABLE IF NOT EXISTS collaboration_changes (
+    uuid TEXT PRIMARY KEY,
+    module_uuid TEXT NOT NULL REFERENCES collaboration_modules(uuid) ON DELETE RESTRICT,
+    revision INTEGER NOT NULL,
+    actor_uuid TEXT REFERENCES users(uuid) ON DELETE SET NULL,
+    operation TEXT NOT NULL,
+    target TEXT NOT NULL,
+    before_json TEXT NOT NULL,
+    after_json TEXT NOT NULL,
+    prev_hash TEXT NOT NULL,
+    entry_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(module_uuid, revision),
+    UNIQUE(module_uuid, entry_hash)
+  );
+  CREATE INDEX IF NOT EXISTS collaboration_changes_target_idx
+    ON collaboration_changes(module_uuid, target, revision DESC);
   `
 ];
 
