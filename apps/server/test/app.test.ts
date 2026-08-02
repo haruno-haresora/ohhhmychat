@@ -512,6 +512,7 @@ test("group collaboration modules keep cell history in a verified hash chain", a
   const module = created.json().data.module;
   assert.equal(module.chainValid, true);
   const columnId = module.state.columns[0].id as string;
+  const secondColumnId = module.state.columns[1].id as string;
   const rowId = randomUUID();
 
   const addedRow = await app.inject({
@@ -544,6 +545,40 @@ test("group collaboration modules keep cell history in a verified hash chain", a
   assert.equal(conflict.statusCode, 409);
 
   const target = `cell:${rowId}:${columnId}`;
+  const mergeId = randomUUID();
+  const merged = await app.inject({
+    method: "POST",
+    url: `/api/conversations/${conversationUuid}/modules/${module.id}/changes`,
+    headers: deviceHeaders(userCookie),
+    payload: {
+      expectedRevision: 3,
+      change: {
+        action: "merge_cells",
+        mergeId,
+        rowIds: [rowId],
+        columnIds: [columnId, secondColumnId],
+        align: "center"
+      }
+    }
+  });
+  assert.equal(merged.statusCode, 200);
+  assert.equal(merged.json().data.module.state.merges[0].id, mergeId);
+
+  const commented = await app.inject({
+    method: "POST",
+    url: `/api/conversations/${conversationUuid}/modules/${module.id}/changes`,
+    headers: deviceHeaders(rootCookie),
+    payload: {
+      expectedRevision: 4,
+      change: { action: "add_comment", commentId: randomUUID(), target, text: "Confirmed at FOH" }
+    }
+  });
+  assert.equal(commented.statusCode, 200);
+  const comments = commented.json().data.module.state.comments[target];
+  assert.equal(comments[0].text, "Confirmed at FOH");
+  assert.equal(comments[0].actorUuid, rootUuid);
+  assert.match(comments[0].createdAt, /^\d{4}-\d{2}-\d{2}T/);
+
   const history = await app.inject({
     method: "GET",
     url: `/api/conversations/${conversationUuid}/modules/${module.id}/history?target=${encodeURIComponent(target)}`,
@@ -551,10 +586,24 @@ test("group collaboration modules keep cell history in a verified hash chain", a
   });
   assert.equal(history.statusCode, 200);
   assert.equal(history.json().data.chainValid, true);
-  assert.equal(history.json().data.changes.length, 1);
-  assert.equal(history.json().data.changes[0].before, "");
-  assert.equal(history.json().data.changes[0].after, "Ready");
-  assert.equal(history.json().data.changes[0].actor.id, userUuid);
+  const cellEdit = history.json().data.changes.find((change: { operation: string }) => change.operation === "set_cell");
+  assert.equal(cellEdit.before, "");
+  assert.equal(cellEdit.after, "Ready");
+  assert.equal(cellEdit.actor.id, userUuid);
+
+  const archived = await app.inject({
+    method: "DELETE",
+    url: `/api/conversations/${conversationUuid}/modules/${module.id}`,
+    headers: deviceHeaders(userCookie)
+  });
+  assert.equal(archived.statusCode, 204);
+  const listed = await app.inject({
+    method: "GET",
+    url: `/api/conversations/${conversationUuid}/modules`,
+    headers: deviceHeaders(rootCookie)
+  });
+  assert.equal(listed.statusCode, 200);
+  assert.equal(listed.json().data.modules.some((item: { id: string }) => item.id === module.id), false);
 });
 
 test("large and many-file uploads require explicit per-user permission", async () => {

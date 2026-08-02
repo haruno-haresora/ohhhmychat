@@ -9,11 +9,12 @@ OhhhMyChat 是一个面向办公室、会议、课堂和临时活动的局域网
 - 好友搜索、好友申请和联系人管理
 - 图片、音频与任意文件上传，基于 SHA-256 的跨会话去重
 - Markdown、GFM、LaTeX 与 Obsidian Callout 消息渲染
-- 简体中文/英语、明暗/跟随系统主题、衬线/无衬线字体
+- 简体中文/英语、Catppuccin Latte/Frappé/跟随系统主题、衬线/无衬线字体
 - `root`、`admin`、`user` 三级权限和管理员 Dashboard
 - 唯一且不可降级的 `root`、管理员批量建号、用户组与账户停用
-- 群聊置顶表格/清单/Checklist，逐单元格修改历史及 HMAC 哈希审计链
-- CSV、XLS(X)、HTML、XML、PPT(X)、DOC(X)、JSON、YAML 等附件的本地安全预览
+- 群聊 Tab 化置顶表格/清单/Checklist，支持表格选区合并、基础格式、逐单元注释、修改历史及 HMAC 哈希审计链
+- CSV、XLS(X)、HTML、XML、PPT(X)、DOC(X)、JSON、YAML、PDF 与常见音频附件的本地安全预览
+- FFmpeg 音频工具箱：参数探测、格式/编码/采样率/码率/区间转换、声道拆分和 downmix
 - 按成员控制超过 2 GiB 大文件及一次超过 20 个文件的发送权限
 - 多 Workspace 数据库、快照及会议场景的数据隔离
 - 桌面端与移动端响应式界面
@@ -27,6 +28,7 @@ OhhhMyChat 是一个面向办公室、会议、课堂和临时活动的局域网
 - Node.js 22 或更高版本
 - pnpm 11 或更高版本
 - Linux、macOS 或 Windows（生产部署推荐 Linux）
+- FFmpeg 与 ffprobe（仅音频工具箱需要；建议使用同一发行版本）
 
 ### 本地开发
 
@@ -110,13 +112,26 @@ Markdown 会经过 HTML 安全过滤。附件使用内容哈希寻址；相同�
 
 支持的浏览器可以直接录制、试听并发送语音。Markdown 文件在聊天中可直接安全预览。普通用户也可从联系人中多选成员并创建群聊。
 
-群聊顶部可同时置顶动态表格、普通清单和 Checklist。群成员可以增删改内容；表格单元格或清单项目可通过右键/长按查看修改人、服务器 UTC 时间、修改前后差异、修订号和哈希。服务端在每次写入前校验整条 HMAC 哈希链；校验失败时模块自动只读。
+群聊顶部的动态表格、普通清单和 Checklist 以 Tab 显示，可同时置顶并快速切换。表格进入编辑模式后可拖选矩形区域，执行合并居中、取消合并、左/中/右对齐和粗体；群成员也可以对每个单元格或清单项右键/长按添加注释、查看注释及修改人、服务器 UTC 时间、前后差异、修订号和哈希。服务端在每次写入前校验整条 HMAC 哈希链；校验失败时模块自动只读。归档会立即从 Tab 和实时列表移除项目，但保留审计记录。
 
-附件预览支持 CSV、JSON、YAML、XML、HTML、Markdown/文本，以及 XLSX、DOCX、PPTX。旧版 XLS/DOC/PPT 使用安全的本地文本提取，不执行宏或嵌入对象。HTML 在无脚本、无网络权限的 sandbox 中展示；单个预览上限为 25 MiB，超限仍可下载原文件。
+附件预览支持 CSV、JSON、YAML、XML、HTML、Markdown/文本、PDF、MP3、M4A、WAV、ALAC、FLAC、OGG、Opus、AAC，以及 XLSX、DOCX、PPTX。旧版 XLS/DOC/PPT 使用安全的本地文本提取，不执行宏或嵌入对象。HTML 在无脚本、无网络权限的 sandbox 中展示；结构化文本预览上限为 25 MiB，PDF/音频使用浏览器原生安全查看器。
+
+### 音频工具箱
+
+左侧“工具箱”目前提供音频处理。上传后由服务端 ffprobe 展示容器、Codec、Bit Rate、Sample Rate、Sample Format、时长、声道布局和 metadata。转换可选择目标容器、Codec、Bit Rate、Sample Rate、开始/结束时间、Mono/Stereo downmix，或把一个/多个声道分别导出。无需滤镜且 Codec 相同时自动使用 stream copy；新文件保留兼容的源 metadata，并写入处理器、源 SHA-256 和转换参数。
+
+服务端必须能执行 `ffmpeg`/`ffprobe`，不在 `PATH` 时配置：
+
+```bash
+OMC_FFMPEG_PATH=/usr/bin/ffmpeg
+OMC_FFPROBE_PATH=/usr/bin/ffprobe
+```
+
+服务端以参数数组启动进程，不使用 shell；处理结果重新计算 SHA-256 后进入现有 BlobStore 和下载鉴权。音频处理会消耗 CPU 和临时磁盘，生产服务器应按演出素材大小预留资源。
 
 ### 外观与语言
 
-在“设置”中可选择简体中文或英语、浅色/深色/跟随系统主题，以及 Noto Sans/Noto Serif 字体栈。Noto Sans SC、Noto Serif SC 和 Noto Color Emoji 已打包在生产构建中，不会访问远程字体服务。选择保存在当前浏览器中。
+在“设置”中可选择简体中文或英语、Catppuccin Latte/Frappé/跟随系统主题，以及 Noto Sans/Noto Serif 字体栈。桌面端用户头像位于左上角，聊天背景包含低对比度 ASCII 猫；过渡动画只使用短时 opacity/transform，并尊重 `prefers-reduced-motion`。Noto Sans SC、Noto Serif SC 和 Noto Color Emoji 已打包在生产构建中，不会访问远程字体服务。选择保存在当前浏览器中。
 
 应用包含 PWA 静态壳，可从支持的浏览器安装到桌面。静态界面资源可离线打开，但发送消息、登录和读取服务端数据仍需要连接局域网服务端。
 

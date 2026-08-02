@@ -46,7 +46,7 @@ import { Avatar, Button, EmptyState, Modal, Spinner, TextField } from "../compon
 import { Markdown } from "../components/Markdown";
 import { FilePreview } from "../components/FilePreview";
 import { CollaborationPanel } from "../components/CollaborationPanel";
-import { buildFilePreview, canPreviewFile, type FilePreviewModel } from "../lib/filePreview";
+import { buildFilePreview, canPreviewFile, isAudioPreview, isPdfPreview, type FilePreviewModel } from "../lib/filePreview";
 
 function formatTime(value?: string) {
   if (!value) return "";
@@ -586,6 +586,7 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
           />
         ) : (
           <>
+            <pre className="ascii-cat" aria-hidden="true">{" /\\_/\\\n( o.o )\n > ^ <"}</pre>
             <header className="flex h-[4.7rem] shrink-0 items-center gap-3 border-b border-line bg-surface/85 px-3 backdrop-blur-xl sm:px-5">
               <Button
                 variant="ghost"
@@ -626,7 +627,7 @@ export function MessagesPage({ currentUser }: { currentUser: User }) {
             )}
             <div
               ref={messagesPaneRef}
-              className="scrollbar min-h-0 flex-1 overflow-y-auto px-3 py-5 sm:px-7"
+              className="scrollbar relative z-[1] min-h-0 flex-1 overflow-y-auto px-3 py-5 sm:px-7"
             >
               {loadingMessages ? (
                 <div className="grid h-full place-items-center text-muted">
@@ -1051,6 +1052,8 @@ function AttachmentView({ attachment, own }: { attachment: Attachment; own: bool
     attachment.mimeType === "text/plain" ||
     /\.md(?:own)?$/i.test(attachment.name);
   const isPreviewable = canPreviewFile(attachment.name, attachment.mimeType);
+  const isPdf = isPdfPreview(attachment.name, attachment.mimeType);
+  const isAudio = isAudioPreview(attachment.name, attachment.mimeType);
 
   const togglePreview = async () => {
     if (previewOpen) {
@@ -1058,6 +1061,7 @@ function AttachmentView({ attachment, own }: { attachment: Attachment; own: bool
       return;
     }
     setPreviewOpen(true);
+    if (isPdf) return;
     if (preview || previewError) return;
     setPreviewLoading(true);
     try {
@@ -1083,7 +1087,7 @@ function AttachmentView({ attachment, own }: { attachment: Attachment; own: bool
       </a>
     );
   }
-  if (attachment.mimeType.startsWith("audio/")) {
+  if (isAudio) {
     return <audio className="mt-2 max-w-full" src={attachment.url} controls preload="metadata" />;
   }
   return (
@@ -1117,7 +1121,9 @@ function AttachmentView({ attachment, own }: { attachment: Attachment; own: bool
       </div>
       {previewOpen && (
         <div className={clsx("max-h-80 overflow-auto border-t p-3", own ? "border-white/10" : "border-line")}>
-          {previewLoading ? (
+          {isPdf ? (
+            <iframe className="h-[28rem] w-full rounded-lg bg-white" src={attachment.url} title={attachment.name} />
+          ) : previewLoading ? (
             <Spinner />
           ) : previewError ? (
             <p className="text-xs text-danger">{previewError}</p>

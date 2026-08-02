@@ -71,12 +71,13 @@ OhhhMyChat 是面向会议、办公室、实验室、教室及其他无互联网
 - 在线消息实时推送、历史消息分页、未读计数、重连补取。
 - 附件 SHA-256 内容寻址和跨会话去重。
 - Markdown 消息开关与安全渲染；Markdown 文件安全预览。
-- 简体中文/英文 i18n，明暗主题，衬线/无衬线字体。
+- 简体中文/英文 i18n，Catppuccin Latte/Frappé/跟随系统主题，衬线/无衬线字体。
 - Message、Contact、Settings 三个基础模块。
 - `admin`/`root` 可见的 Server Admin 模块和 Dashboard。
 - 多工作区/多数据库，活动工作区切换，快照归档与新建空工作区。
 - 密码哈希存储、密码重置申请与管理员执行重置。
 - PWA 基础能力、桌面/移动端响应式布局、离线壳页面。
+- 内置 FFmpeg 音频工具箱，支持探测、转换、裁切、声道拆分和 downmix。
 
 ### 5.2 Should：首个稳定版本
 
@@ -124,8 +125,10 @@ OhhhMyChat 是面向会议、办公室、实验室、教室及其他无互联网
 - admin/root 已可批量创建最多 200 个账户；root 可创建、任免和软删除 admin，任何路径均不能给 root 自己降级。
 - 已实现管理员用户组和成员编组，不改变聊天会话成员权限语义。
 - 群聊可置顶多个动态表格、普通清单和 Checklist；所有成员可协作增删改，写入使用期望修订号防止静默覆盖。
-- 协作变化保存修改人、服务器 UTC 时间、目标、before/after、前哈希与 HMAC-SHA256；单元格/项目右键或长按可查看增减差异。链校验失败时拒绝继续写入。
-- 附件已支持 CSV、XLS(X)、HTML、XML、PPT(X)、DOC(X)、JSON、YAML、Markdown/文本安全预览。HTML 无脚本/网络权限；现代 Office 只读取 Open XML；旧版 Office 仅做保守文本提取。
+- 置顶模块以 Tab 显示；表格编辑模式支持矩形多选、合并/取消合并、基础对齐和粗体。
+- 协作变化保存修改人、服务器 UTC 时间、目标、before/after、前哈希与 HMAC-SHA256；单元格/项目右键或长按可添加和查看注释及增减差异。链校验失败时拒绝继续写入。
+- 附件已支持 CSV、XLS(X)、HTML、XML、PPT(X)、DOC(X)、JSON、YAML、Markdown/文本、PDF 和主要音频格式安全预览。HTML 无脚本/网络权限；现代 Office 只读取 Open XML；旧版 Office 仅做保守文本提取。
+- 左侧音频工具箱通过本地 FFmpeg/ffprobe 探测并转换音频，支持 Codec/容器/码率/采样率/区间、声道拆分与 downmix；可复用编码时 stream copy，输出写入可追踪 metadata。
 - 非 root 默认不得发送超过 2 GiB 的单文件或一次选择超过 20 个文件；admin/root 可逐成员授权，root 始终拥有两项权限。
 - Server 可直接读取本地证书/私钥启动 HTTPS；录音 UI 会区分非安全上下文、权限拒绝、设备占用与浏览器不支持。
 
@@ -172,6 +175,9 @@ OhhhMyChat 是面向会议、办公室、实验室、教室及其他无互联网
    - 仅 `admin` 和 `root` 可见。
    - Dashboard、用户与权限、群聊、密码重置、存储、工作区与快照、审计。
    - 高风险能力按角色进一步限制。
+5. **Toolbox / 工具箱**
+   - 首个工具为音频：上传探测、格式转换、区间裁切、声道拆分、downmix 与结果下载。
+   - 处理由局域网服务端完成，结果复用附件内容寻址和访问控制。
 
 ### 8.2 响应式要求
 
@@ -342,8 +348,8 @@ OhhhMyChat 是面向会议、办公室、实验室、教室及其他无互联网
 
 **PREF-01**
 
-- 主题支持浅色、深色、跟随系统，默认跟随系统。
-- 明暗主题均采用 Anthropic Claude 风格的暖中性色、橙色强调色与克制对比度；必须满足 WCAG 2.1 AA 的主要文本和交互对比度。
+- 主题支持 Catppuccin Latte、Frappé 与跟随系统，默认跟随系统。
+- 主题采用 Catppuccin 官方语义色板与克制对比度；必须满足 WCAG 2.1 AA 的主要文本和交互对比度。
 - 字体支持无衬线与衬线，默认无衬线。
 - 项目内置开源 Noto Sans/Serif、Noto CJK/Extra/Emoji 所需字重/子集，不依赖远程字体。
 - 语言支持 `zh-CN`、`en`，所有用户可见字符串、错误和日期格式通过 i18n 层输出。
@@ -419,6 +425,15 @@ OhhhMyChat 是面向会议、办公室、实验室、教室及其他无互联网
 - 快照校验失败时不能标记为可用。
 - 切换失败可回滚到原活动工作区，不留下两个“活动”状态。
 
+### 9.10 音频工具箱
+
+**AUDIO-01 探测与转换**
+
+- 已登录用户可上传音频并读取容器、Codec、Bit Rate、Sample Rate、Sample Format、时长、声道布局与 metadata。
+- 可选择目标容器、Codec、码率、采样率和开始/结束时间；多声道音频可拆出一个或多个独立声道，或 downmix 为 Mono/Stereo。
+- 不需要滤镜且目标 Codec 与源相同时应 stream copy；输出重新计算服务端 SHA-256，并保留兼容源 metadata、写入处理器/源哈希/转换参数。
+- FFmpeg 不可用、参数不兼容、超时或输入无音频流时必须给出明确失败，不执行 shell 拼接。
+
 ## 10. 关键用户故事
 
 1. 作为首次部署者，我希望打开服务地址并创建首个账户，从而获得 `root` 权限并完成服务器初始化。
@@ -433,7 +448,7 @@ OhhhMyChat 是面向会议、办公室、实验室、教室及其他无互联网
 
 ## 11. 全局交互与视觉规范
 
-- 视觉基调参考 Anthropic Claude 的暖白/深棕黑背景、柔和边界、橙色强调，禁止直接复制第三方商标资产。
+- 浅色使用 Catppuccin Latte，深色使用 Catppuccin Frappé；使用官方 palette token，不复制第三方商标资产。
 - 动画用于表达状态变化，不作为装饰堆叠；常规过渡建议 120–240 ms，采用自然的自定义 cubic-bezier 曲线。
 - 尊重 `prefers-reduced-motion`，此时关闭非必要位移和缩放。
 - 所有异步操作呈现进行中、成功、失败状态；危险操作需明确对象和影响。
@@ -514,6 +529,9 @@ OhhhMyChat 是面向会议、办公室、实验室、教室及其他无互联网
 - [x] 前端 `zh-CN`/`en`、明暗/系统主题、衬线/无衬线切换和 Fontsource Noto 本地打包。
 - [x] Markdown/GFM/LaTeX/Callout 渲染使用 sanitize 管线，支持 Markdown 文件预览。
 - [x] VitePWA manifest 与静态壳配置不缓存 API/用户消息。
+- [x] 置顶协作 Tab、表格基础选区/合并/格式、单元注释和归档同步。
+- [x] PDF/主要音频预览，以及 FFmpeg 参数探测、转换、downmix、声道拆分和 metadata 写入。
+- [x] Catppuccin Latte/Frappé、轻量全局动效、左上角用户头像与 ASCII 猫聊天背景。
 - [x] README、DEVLOG、CHANGELOG 已建立并记录 0.1.0。
 
 ### 14.2 稳定版发布待办

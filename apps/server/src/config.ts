@@ -13,6 +13,8 @@ export interface ServerConfig {
   maxUploadBytes: number;
   tlsCertPath?: string;
   tlsKeyPath?: string;
+  ffmpegPath: string;
+  ffprobePath: string;
 }
 
 function booleanValue(value: string | undefined) {
@@ -43,6 +45,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     sessionDays: Number(env.OMC_SESSION_DAYS ?? 30),
     maxUploadBytes: Number(env.OMC_MAX_UPLOAD_BYTES ?? env.MAX_UPLOAD_BYTES ?? 8 * 1024 * 1024 * 1024),
     tlsCertPath: env.OMC_TLS_CERT ? path.resolve(env.OMC_TLS_CERT) : undefined,
-    tlsKeyPath: env.OMC_TLS_KEY ? path.resolve(env.OMC_TLS_KEY) : undefined
+    tlsKeyPath: env.OMC_TLS_KEY ? path.resolve(env.OMC_TLS_KEY) : undefined,
+    ffmpegPath: env.OMC_FFMPEG_PATH ?? "ffmpeg",
+    ffprobePath: env.OMC_FFPROBE_PATH ?? "ffprobe"
   };
 }

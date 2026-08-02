@@ -197,6 +197,14 @@ export async function buildFilePreview(name: string, mimeType: string, buffer: A
 }
 
 export function canPreviewFile(name: string, mimeType: string) {
-  return /\.(?:csv|xlsx?|html?|xml|pptx?|docx?|json|ya?ml|md|markdown|txt)$/i.test(name) ||
-    /(?:text\/|json|xml|csv|officedocument|msword|ms-excel|ms-powerpoint)/i.test(mimeType);
+  return /\.(?:csv|xlsx?|html?|xml|pptx?|docx?|json|ya?ml|md|markdown|txt|pdf|mp3|m4a|wav|wave|alac|flac|ogg|oga|opus|aac)$/i.test(name) ||
+    /(?:text\/|audio\/|application\/pdf|json|xml|csv|officedocument|msword|ms-excel|ms-powerpoint)/i.test(mimeType);
+}
+
+export function isPdfPreview(name: string, mimeType: string) {
+  return /\.pdf$/i.test(name) || mimeType.toLowerCase() === "application/pdf";
+}
+
+export function isAudioPreview(name: string, mimeType: string) {
+  return /\.(?:mp3|m4a|wav|wave|alac|flac|ogg|oga|opus|aac)$/i.test(name) || mimeType.startsWith("audio/");
 }

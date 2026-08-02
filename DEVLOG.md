@@ -2,6 +2,17 @@
 
 本文件记录需求、判断、权衡和执行。新记录按时间倒序排列。
 
+## 2026-08-02 — Tab 协作表格、单元注释、Catppuccin 与音频工具箱
+
+- 群聊置顶动态项目改为单内容区 + Tab 切换，并增加统一管理弹窗；渲染严格只使用 `pinned` 项目。归档成功后使旧加载请求失效、立即清理本地状态，修复归档后仍残留在顶部的问题。
+- 表格状态以兼容旧 JSON 的方式增加 `merges`、逐单元 `formats` 与 `comments`。编辑模式支持拖选连续矩形、合并居中/取消合并、左中右对齐和粗体；服务端验证矩形连续性、合并重叠、行列存在性和修订号。
+- 表格单元格及清单项可右键/长按查看和添加注释；服务端写入 actor UUID、显示名和 UTC 时间，注释 before/after 与其他修改使用同一 HMAC 前向链。
+- 下载路由为 PDF 和常见音频提供鉴权后的 inline 响应；聊天附件增加 PDF iframe 与按 MIME/扩展识别的原生音频预览。
+- 左侧增加音频工具箱。文件先进入现有 SHA-256 BlobStore，再由 ffprobe 读取详细参数；FFmpeg 支持容器、Codec、Bit Rate、Sample Rate、Length Range、单/多声道拆分和 Mono/Stereo downmix。无需滤镜且编码一致时使用 stream copy；输出保留可复制 metadata 并追加处理器、源哈希与参数。
+- FFmpeg 进程使用枚举参数和 `spawn(shell:false)`，输入只来自哈希路径，输出使用随机临时名并设置 20 分钟超时；结果再次流式计算 SHA-256 后进入现有附件鉴权。
+- 主题替换为 Catppuccin Latte/Frappé，移除左上聊天图标并将用户头像移至左上；聊天背景增加低对比度 ASCII 猫，全局动效限制为短时 opacity/transform 且尊重 reduced-motion。
+- 验证：前后端 TypeScript 检查通过；服务端 11/11（包含真实 FFmpeg Stereo→Mono、16 kHz FLAC、metadata 与哈希持久化），Web 10/10。
+
 ## 2026-08-01 — 现场协作、组织管理、文件预览与麦克风修复
 
 - 将 root 不变量从“至少一个”收紧为“每 Workspace 恰好一个”：迁移会保留最早 root、将历史额外 root 降为 admin，并建立部分唯一索引；所有 API 禁止创建第二个 root、删除或降级唯一 root。

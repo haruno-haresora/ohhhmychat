@@ -4,33 +4,36 @@
 
 :root {
   color-scheme: light;
-  --canvas: 247 244 237;
-  --surface: 252 250 246;
-  --raised: 255 254 251;
-  --ink: 45 43 39;
-  --muted: 119 113 104;
-  --line: 224 219 209;
-  --accent: 201 94 65;
-  --accent-soft: 246 228 219;
-  --success: 89 132 91;
-  --danger: 184 68 64;
+  --canvas: 220 224 232;
+  --surface: 239 241 245;
+  --raised: 230 233 239;
+  --ink: 76 79 105;
+  --muted: 108 111 133;
+  --line: 188 192 204;
+  --accent: 136 57 239;
+  --accent-soft: 204 208 218;
+  --success: 64 160 43;
+  --danger: 210 15 57;
+  --motion-fast: 150ms;
+  --motion-standard: 220ms;
+  --motion-ease: cubic-bezier(.22, 1, .36, 1);
   font-family: "Noto Sans SC Variable", "Noto Sans SC", "Noto Sans", "Noto Color Emoji", system-ui, sans-serif;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
 }
 
-:root[data-theme="dark"] {
+:root[data-theme="frappe"] {
   color-scheme: dark;
-  --canvas: 31 30 28;
-  --surface: 38 37 34;
-  --raised: 45 43 40;
-  --ink: 238 233 224;
-  --muted: 165 159 150;
-  --line: 64 61 56;
-  --accent: 218 119 87;
-  --accent-soft: 72 47 39;
-  --success: 116 158 113;
-  --danger: 225 111 102;
+  --canvas: 35 38 52;
+  --surface: 48 52 70;
+  --raised: 65 69 89;
+  --ink: 198 208 245;
+  --muted: 165 173 206;
+  --line: 81 87 109;
+  --accent: 202 158 230;
+  --accent-soft: 65 69 89;
+  --success: 166 209 137;
+  --danger: 231 130 132;
 }
 
 :root[data-font="serif"] {
@@ -67,6 +70,15 @@ select {
 
 button {
   -webkit-tap-highlight-color: transparent;
+}
+
+button,
+a,
+input,
+textarea,
+select {
+  transition-duration: var(--motion-fast);
+  transition-timing-function: var(--motion-ease);
 }
 
 ::selection {
@@ -145,13 +157,13 @@ button {
 }
 
 .stat-blue {
-  color: #607e9d;
-  background: rgb(96 126 157 / 0.13);
+  color: #1e66f5;
+  background: rgb(30 102 245 / 0.13);
 }
 
 .stat-gold {
-  color: #a57d3e;
-  background: rgb(197 159 95 / 0.14);
+  color: #df8e1d;
+  background: rgb(223 142 29 / 0.14);
 }
 
 .markdown {
@@ -311,6 +323,76 @@ button {
 
 .animate-rise {
   animation: rise 0.4s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-panel-in,
+.message-bubble {
+  animation: panel-in var(--motion-standard) var(--motion-ease) both;
+}
+
+.nav-item:hover {
+  transform: translateY(-1px);
+}
+
+.ascii-cat {
+  position: absolute;
+  z-index: 0;
+  left: 50%;
+  top: 51%;
+  margin: 0;
+  transform: translate(-50%, -50%);
+  color: rgb(var(--ink));
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: clamp(2.4rem, 8vw, 6.5rem);
+  font-weight: 700;
+  line-height: 1.15;
+  opacity: 0.055;
+  pointer-events: none;
+  user-select: none;
+  white-space: pre;
+}
+
+:root[data-theme="frappe"] .ascii-cat {
+  opacity: 0.075;
+}
+
+.format-button {
+  display: grid;
+  width: 1.75rem;
+  height: 1.75rem;
+  place-items: center;
+  border-radius: 0.5rem;
+  color: rgb(var(--muted));
+}
+
+.format-button:hover:not(:disabled) {
+  background: rgb(var(--surface));
+  color: rgb(var(--ink));
+}
+
+.format-button:disabled {
+  opacity: 0.35;
+}
+
+.cell-selected {
+  background: rgb(var(--accent) / 0.11);
+  box-shadow: inset 0 0 0 1px rgb(var(--accent) / 0.65);
+}
+
+.audio-drop:hover {
+  border-color: rgb(var(--accent) / 0.55);
+  transform: translateY(-2px);
 }
 
 @media (prefers-reduced-motion: reduce) {

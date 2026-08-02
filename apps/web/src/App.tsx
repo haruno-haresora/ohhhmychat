@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ContactRound, MessageCircle, Settings, ShieldCheck } from "lucide-react";
+import { ContactRound, MessageCircle, Settings, ShieldCheck, Wrench } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import clsx from "clsx";
 import { api } from "./lib/api";
@@ -9,18 +9,26 @@ import { MessagesPage } from "./pages/MessagesPage";
 import { ContactsPage } from "./pages/ContactsPage";
 import { SettingsPage, type Preferences } from "./pages/SettingsPage";
 import { AdminPage } from "./pages/AdminPage";
+import { AudioToolboxPage } from "./pages/AudioToolboxPage";
 import { Avatar, Spinner } from "./components/ui";
 import { chatSocket } from "./lib/socket";
 
-type Module = "messages" | "contacts" | "settings" | "admin";
+type Module = "messages" | "contacts" | "tools" | "settings" | "admin";
 
 function getPreferences(): Preferences {
   const raw = localStorage.getItem("ohhh-preferences");
   if (raw) {
     try {
       const value = JSON.parse(raw) as Partial<Preferences>;
+      const savedTheme = String((value as { theme?: unknown }).theme ?? "");
       return {
-        theme: (["system", "light", "dark"].includes(value.theme ?? "") ? value.theme : "system") as ThemePreference,
+        theme: (["system", "latte", "frappe"].includes(savedTheme)
+          ? savedTheme
+          : savedTheme === "light"
+            ? "latte"
+            : savedTheme === "dark"
+              ? "frappe"
+              : "system") as ThemePreference,
         font: (["sans", "serif"].includes(value.font ?? "") ? value.font : "sans") as FontPreference,
         locale: (value.locale === "en" ? "en" : "zh-CN") as Locale,
       };
@@ -46,12 +54,12 @@ export default function App() {
     const root = document.documentElement;
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const apply = () => {
-      const dark = preferences.theme === "dark" || (preferences.theme === "system" && media.matches);
-      root.dataset.theme = dark ? "dark" : "light";
-      root.classList.toggle("dark", dark);
+      const frappe = preferences.theme === "frappe" || (preferences.theme === "system" && media.matches);
+      root.dataset.theme = frappe ? "frappe" : "latte";
+      root.classList.toggle("dark", frappe);
       root.dataset.font = preferences.font;
       const meta = document.querySelector('meta[name="theme-color"]');
-      meta?.setAttribute("content", dark ? "#22211f" : "#f7f4ed");
+      meta?.setAttribute("content", frappe ? "#303446" : "#eff1f5");
     };
     apply();
     media.addEventListener("change", apply);
@@ -79,6 +87,7 @@ export default function App() {
   const navigation = [
     { id: "messages" as const, label: t("common.messages"), icon: MessageCircle },
     { id: "contacts" as const, label: t("common.contacts"), icon: ContactRound },
+    { id: "tools" as const, label: t("common.toolbox"), icon: Wrench },
     { id: "settings" as const, label: t("common.settings"), icon: Settings },
     ...(canAdmin ? [{ id: "admin" as const, label: t("common.admin"), icon: ShieldCheck }] : []),
   ];
@@ -87,12 +96,8 @@ export default function App() {
     <div className="h-dvh overflow-hidden bg-canvas text-ink">
       <div className="grid h-full min-h-0 md:grid-cols-[5rem_minmax(0,1fr)]">
         <aside className="hidden min-h-0 flex-col items-center border-r border-line bg-surface py-4 md:flex">
-          <button
-            className="mb-7 grid h-11 w-11 place-items-center rounded-2xl bg-accent text-white shadow-md transition duration-300 ease-gentle hover:rotate-3 hover:scale-105"
-            onClick={() => setModule("messages")}
-            aria-label="OhhhMyChat"
-          >
-            <MessageCircle size={21} />
+          <button className="mb-7 rounded-full ring-accent transition hover:-translate-y-0.5 hover:ring-2 hover:ring-offset-2 hover:ring-offset-surface" onClick={() => setModule("settings")} aria-label={user.displayName}>
+            <Avatar user={user} size="md" online />
           </button>
           <nav className="grid gap-2" aria-label={t("common.mainNavigation")}>
             {navigation.map((item) => (
@@ -113,13 +118,11 @@ export default function App() {
               </button>
             ))}
           </nav>
-          <button className="mt-auto rounded-full ring-accent transition hover:ring-2 hover:ring-offset-2 hover:ring-offset-surface" onClick={() => setModule("settings")} aria-label={user.displayName}>
-            <Avatar user={user} size="md" online />
-          </button>
         </aside>
 
         <main className="min-h-0 min-w-0 pb-[calc(4.6rem+env(safe-area-inset-bottom))] md:pb-0">
           {module === "messages" && <MessagesPage currentUser={user} />}
+          {module === "tools" && <AudioToolboxPage />}
           {module === "contacts" && (
             <ContactsPage
               onConversation={(id) => {

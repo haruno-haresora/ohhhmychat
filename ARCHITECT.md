@@ -34,6 +34,7 @@ OhhhMyChat 采用 TypeScript Monorepo，在一个局域网服务节点上提供�
 | PWA | `vite-plugin-pwa` manifest/静态壳，配置 prompt 注册 | 增加可见的更新提示、安全刷新和离线策略测试 |
 | 字体 | Fontsource Noto Sans SC Variable、Noto Serif SC Variable、Noto Color Emoji | 按许可/体积补齐所需 Noto CJK/Extra 子集 |
 | Server | Fastify + TypeScript | 保持 |
+| 音频处理 | 本机 FFmpeg/ffprobe 子进程；无 shell 参数拼接 | 保持并增加并发/队列治理 |
 | 实时 | `@fastify/websocket`，进程内连接集合 | 版本化事件、游标恢复、背压与一致鉴权 |
 | Database | better-sqlite3 + `PRAGMA user_version` 迁移 | 保持 SQLite 并强化控制面和迁移测试 |
 | 密码 | bcryptjs，cost 12 | Argon2id，并提供渐进重哈希 |
@@ -210,7 +211,7 @@ Tailwind theme 仅消费语义 token，例如：
 - `--font-sans`, `--font-serif`, `--font-emoji`
 - `--radius-*`, `--shadow-*`, `--motion-duration-*`, `--motion-ease-*`
 
-浅色和深色 token 使用 Claude 风格暖色板，但颜色值必须通过对比度测试。动画使用统一 cubic-bezier token，并尊重 `prefers-reduced-motion`。
+浅色使用 Catppuccin Latte、深色使用 Catppuccin Frappé 官方 token，并通过语义变量映射到 canvas/surface/ink/accent 等用途。动画仅使用短时 opacity/transform 和统一 cubic-bezier token，避免移动端高成本粒子/滤镜，并尊重 `prefers-reduced-motion`。
 
 字体从本地静态资源按语言和字重分片。必须保留 Noto 字体许可证；通过 `font-display: swap` 和合理 preload 控制首屏，不一次预载全部 CJK 字体。
 
@@ -235,6 +236,7 @@ Tailwind theme 仅消费语义 token，例如：
 | `conversations` | 私聊/群聊、成员、群角色 |
 | `messages` | 消息写入、分页、幂等、事件游标 |
 | `attachments` | 上传、哈希、元数据、引用和下载鉴权 |
+| `audio-tools` | ffprobe 参数探测、FFmpeg 转换/裁切/声道处理、输出入库 |
 | `presence` | WebSocket 连接与临时在线聚合 |
 | `admin` | 指标、用户/群聊管理、审计 |
 | `workspaces` | 工作区创建、快照、切换、恢复协调 |
@@ -339,7 +341,7 @@ collaboration_changes
   prev_hash, entry_hash, created_at
 ```
 
-每次修改带 `expectedRevision`，在同一 SQLite 事务中更新状态并追加变化。`entry_hash` 是以数据目录独立 `.audit-secret` 为密钥，对模块 ID、修订号、actor、operation、target、before/after、前哈希和服务器时间计算的 HMAC-SHA256。读取和修改前从创世记录重新验证到 `head_hash`；失败时模块只读。数据库与密钥均被同一高权限攻击者完全控制时仍不能提供绝对不可篡改保证，因此运维备份应同时外部保存链头/快照校验和。
+每次修改带 `expectedRevision`，在同一 SQLite 事务中更新状态并追加变化。`state_json` 向后兼容地保存表格 `merges`、逐单元 `formats` 和 `comments`；注释包含服务端写入的 actor UUID、显示名和时间。`entry_hash` 是以数据目录独立 `.audit-secret` 为密钥，对模块 ID、修订号、actor、operation、target、before/after、前哈希和服务器时间计算的 HMAC-SHA256。读取和修改前从创世记录重新验证到 `head_hash`；失败时模块只读。数据库与密钥均被同一高权限攻击者完全控制时仍不能提供绝对不可篡改保证，因此运维备份应同时外部保存链头/快照校验和。
 
 #### 联系人与会话
 
@@ -591,6 +593,7 @@ snapshot: creating -> verifying -> ready
 | `DELETE /api/conversations/:id` | 群主解散群聊 |
 | `/api/conversations/:id/messages` | 历史和发送 |
 | `/api/files`, `/api/files/:hash` | 单文件上传和鉴权下载 |
+| `/api/audio/probe`, `/api/audio/convert` | 鉴权音频探测、转换、裁切与声道处理 |
 | `/api/admin/stats`, `/api/admin/users/*`, `/api/admin/groups` | Dashboard、角色、直接临时密码重置、管理建群 |
 | `/api/admin/workspaces/*` | 列表、创建、`snapshot`、`switch` |
 | `/api/health` | 活动 workspace 健康信息 |
@@ -812,7 +815,8 @@ LAN 不是可信边界。考虑：
 | 用户名竞态/首 root 竞态 | 唯一索引、`BEGIN IMMEDIATE` 事务 |
 | 路径穿越 | 物理路径仅由服务端 hash 派生，文件名不参与路径 |
 | 哈希声明欺骗 | 服务端流式计算 SHA-256，并校验大小/MIME |
-| 磁盘/内存 DoS | 配额、大小/速率限制、流式 I/O、WS 背压、Markdown 限额 |
+| 磁盘/内存/CPU DoS | 配额、大小/速率限制、流式 I/O、FFmpeg 超时、WS 背压、Markdown 限额 |
+| FFmpeg 参数/路径注入 | 服务端枚举参数、哈希派生输入路径、随机临时输出、`spawn(shell:false)` |
 | SQLite 损坏/快照不一致 | WAL checkpoint、backup API、完整性与校验和验证 |
 | 管理误操作 | 最小权限、二次确认、最后 root 不变量、审计、可恢复快照 |
 | 指纹误当认证 | 指纹仅作风险信号，真正认证依赖随机设备令牌 |
@@ -839,7 +843,7 @@ LAN 不是可信边界。考虑：
 
 目标配置来源为环境变量或权限受限配置文件，启动时由 Zod 校验。至少包括：
 
-0.1.0 实际读取 `OMC_HOST`/`HOST`、`OMC_PORT`/`PORT`、`OMC_DATA_DIR`/`DATA_DIR`、`OMC_WEB_ROOT`/`WEB_ROOT`、`OMC_CORS_ORIGINS`、`OMC_SECURE_COOKIES`/`COOKIE_SECURE`、`OMC_SESSION_DAYS`、`OMC_MAX_UPLOAD_BYTES`/`MAX_UPLOAD_BYTES`。当前配置是手写解析，尚未整体用 Zod fail-fast 校验。
+0.1.0 实际读取 `OMC_HOST`/`HOST`、`OMC_PORT`/`PORT`、`OMC_DATA_DIR`/`DATA_DIR`、`OMC_WEB_ROOT`/`WEB_ROOT`、`OMC_CORS_ORIGINS`、`OMC_SECURE_COOKIES`/`COOKIE_SECURE`、`OMC_SESSION_DAYS`、`OMC_MAX_UPLOAD_BYTES`/`MAX_UPLOAD_BYTES`、`OMC_FFMPEG_PATH`、`OMC_FFPROBE_PATH`。当前配置是手写解析，尚未整体用 Zod fail-fast 校验。
 
 ```text
 OMC_HOST
@@ -1006,6 +1010,13 @@ ADR 的“接受”表示方向已确定，不等于代码全部实现；以每�
 - **决策**：表格/清单状态使用单行 JSON 快照承担读取，以不可删除的逐修订 change 行记录差异；写入必须携带期望修订号，并以独立服务端密钥计算前向 HMAC 链。
 - **原因**：现场协作需要低延迟完整状态读取、明确并发冲突和可定位到单元格的修改历史；普通 SHA 链无法阻止只改数据库后重算整链。
 - **代价**：需要保护并备份 `.audit-secret`；极高权限磁盘攻击仍需外部链头/签名快照才能进一步抵御。
+
+### ADR-012：音频工具使用本机 FFmpeg/ffprobe 与现有 BlobStore
+
+- **状态**：接受并实现基础版本
+- **决策**：先通过现有鉴权上传取得内容哈希，服务端以枚举参数和 `spawn(shell:false)` 调用 FFmpeg/ffprobe；输出重新计算 SHA-256 后写入现有附件与上传者映射。
+- **原因**：FFmpeg 对演出常见格式、声道布局、stream copy、downmix 和 metadata 支持成熟，且不引入运行时公网依赖。
+- **代价**：部署节点必须安装二进制；转码占用 CPU/临时磁盘，当前同步请求模型后续需要按现场并发证据增加队列、取消和资源配额。
 
 ## 20. 演进触发条件
 

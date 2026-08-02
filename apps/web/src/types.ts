@@ -1,6 +1,6 @@
 export type Role = "root" | "admin" | "user";
 export type Presence = "online" | "away" | "offline";
-export type ThemePreference = "system" | "light" | "dark";
+export type ThemePreference = "system" | "latte" | "frappe";
 export type FontPreference = "sans" | "serif";
 export type Locale = "zh-CN" | "en";
 
@@ -102,12 +102,28 @@ export interface CollaborationModule {
     columns?: Array<{ id: string; label: string }>;
     rows?: Array<{ id: string; cells: Record<string, string> }>;
     items?: Array<{ id: string; text: string; checked?: boolean }>;
+    merges?: Array<{
+      id: string;
+      rowIds: string[];
+      columnIds: string[];
+      align: "left" | "center" | "right";
+    }>;
+    formats?: Record<string, { align?: "left" | "center" | "right"; bold?: boolean }>;
+    comments?: Record<string, CollaborationComment[]>;
   };
   revision: number;
   headHash: string;
   pinned: boolean;
   chainValid: boolean;
   updatedAt: string;
+}
+
+export interface CollaborationComment {
+  id: string;
+  text: string;
+  actorUuid: string;
+  actorDisplayName: string;
+  createdAt: string;
 }
 
 export interface CollaborationChange {
@@ -121,6 +137,36 @@ export interface CollaborationChange {
   prevHash: string;
   hash: string;
   createdAt: string;
+}
+
+export interface AudioStreamInfo {
+  index: number;
+  codec: string;
+  codecLongName: string;
+  sampleRate: number;
+  channels: number;
+  channelLayout: string;
+  bitRate: number | null;
+  sampleFormat: string;
+  duration: number | null;
+}
+
+export interface AudioProbeInfo {
+  filename: string;
+  format: string;
+  formatLongName: string;
+  duration: number;
+  size: number;
+  bitRate: number | null;
+  tags: Record<string, string>;
+  streams: AudioStreamInfo[];
+}
+
+export interface AudioToolOutput {
+  attachment: Attachment;
+  probe: AudioProbeInfo;
+  copiedCodec: boolean;
+  reusedSource: boolean;
 }
 
 export interface ApiList<T> {

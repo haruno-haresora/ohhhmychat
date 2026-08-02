@@ -5,7 +5,8 @@ import { buildFilePreview, canPreviewFile } from "../src/lib/filePreview";
 test("recognizes the supported common data and Office preview formats", () => {
   for (const name of [
     "data.csv", "book.xls", "book.xlsx", "page.html", "tree.xml", "deck.ppt", "deck.pptx",
-    "letter.doc", "letter.docx", "data.json", "config.yaml", "config.yml",
+    "letter.doc", "letter.docx", "data.json", "config.yaml", "config.yml", "manual.pdf",
+    "mix.mp3", "master.m4a", "stem.wav", "archive.flac", "reference.alac", "take.ogg", "voice.aac",
   ]) {
     assert.equal(canPreviewFile(name, "application/octet-stream"), true, name);
   }

@@ -6,6 +6,10 @@
 
 ### Added
 
+- 置顶动态项目改为 Tab 切换；表格增加编辑模式、矩形选区、合并居中、取消合并、对齐和粗体。
+- 表格单元格与清单项注释，注释包含成员身份与服务器时间并进入 HMAC 审计链。
+- PDF 和 MP3/M4A/WAV/ALAC/FLAC/OGG/Opus/AAC 等音频附件预览。
+- FFmpeg 音频工具箱：参数探测、格式/Codec/码率/采样率/区间转换、声道拆分、downmix、stream copy 和输出 metadata。
 - 唯一 root 数据库约束；root 可创建、任免和停用 admin，admin/root 可批量创建普通账户。
 - 管理员用户组，以及每成员的大文件/多文件发送权限开关。
 - 群聊置顶动态表格、清单和 Checklist；修改采用 HMAC 前向哈希链，支持单元格右键/长按查看服务器时间、修改者和前后差异。
@@ -18,10 +22,12 @@
 
 ### Changed
 
+- 全局主题切换为 Catppuccin Latte/Frappé；加入尊重 reduced-motion 的轻量动效、ASCII 猫聊天背景，并将用户头像移到左上角、移除原聊天图标。
 - 消息输入框的 Enter 键改为换行；桌面端使用 `Ctrl+Enter` 发送，移动端使用发送按钮。
 
 ### Fixed
 
+- 归档动态项目后仍因 pinned 面板渲染全部活动模块及异步刷新竞态而残留在群聊顶部。
 - 录音现在检测 HTTPS 安全上下文、浏览器能力、权限拒绝和设备占用，并为 WebM/Ogg/MP4 选择兼容编码；局域网部署可通过内置 TLS 获得麦克风权限。
 - Markdown 增加聊天软换行、折叠/展开 Callout 标记、稳定的 GFM Checklist/表格/删除线渲染和远程图片阻断。
 - 消息发送或实时接收后，`scrollIntoView()` 连带滚动整个 SPA 视口而出现白屏；自动滚动现在仅作用于消息面板，并增加顶层渲染错误恢复页。

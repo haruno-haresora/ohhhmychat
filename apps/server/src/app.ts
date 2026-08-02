@@ -15,6 +15,12 @@ import { type ServerConfig, loadConfig } from "./config.js";
 import { WorkspaceManager } from "./db.js";
 import { AppError, errorHandler } from "./errors.js";
 import type { AuthContext, PublicUser, Role, SessionUser } from "./types.js";
+import {
+  convertAudio,
+  persistAudioOutput,
+  probeAudio,
+  type AudioConvertOptions
+} from "./audio-tools.js";
 
 const usernameSchema = z.string().trim().min(3).max(32).regex(/^[\p{L}\p{N}_.-]+$/u);
 const passwordSchema = z.string().min(8).max(128);
@@ -44,12 +50,45 @@ const moduleActionSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("add_row"), rowId: uuidSchema }),
   z.object({ action: z.literal("delete_row"), rowId: uuidSchema }),
   z.object({ action: z.literal("set_cell"), rowId: uuidSchema, columnId: uuidSchema, value: z.string().max(20_000) }),
+  z.object({
+    action: z.literal("merge_cells"),
+    mergeId: uuidSchema,
+    rowIds: z.array(uuidSchema).min(1).max(10_000),
+    columnIds: z.array(uuidSchema).min(1).max(100),
+    align: z.enum(["left", "center", "right"]).default("center")
+  }),
+  z.object({ action: z.literal("unmerge_cells"), mergeId: uuidSchema }),
+  z.object({
+    action: z.literal("format_cells"),
+    rowIds: z.array(uuidSchema).min(1).max(10_000),
+    columnIds: z.array(uuidSchema).min(1).max(100),
+    align: z.enum(["left", "center", "right"]).optional(),
+    bold: z.boolean().optional()
+  }),
   z.object({ action: z.literal("add_item"), itemId: uuidSchema, text: z.string().trim().min(1).max(20_000) }),
   z.object({ action: z.literal("update_item"), itemId: uuidSchema, text: z.string().max(20_000).optional(), checked: z.boolean().optional() }),
-  z.object({ action: z.literal("delete_item"), itemId: uuidSchema })
+  z.object({ action: z.literal("delete_item"), itemId: uuidSchema }),
+  z.object({
+    action: z.literal("add_comment"),
+    commentId: uuidSchema,
+    target: z.string().min(1).max(200).regex(/^(cell|item):[0-9a-f-]+(?::[0-9a-f-]+)?$/i),
+    text: z.string().trim().min(1).max(2_000)
+  })
 ]);
 
 type ModuleAction = z.infer<typeof moduleActionSchema>;
+
+const audioConvertSchema = z.object({
+  attachmentHash: z.string().regex(/^[a-f0-9]{64}$/),
+  container: z.enum(["mp3", "m4a", "wav", "flac", "ogg", "opus", "mka"]),
+  codec: z.enum(["copy", "mp3", "aac", "flac", "alac", "opus", "vorbis", "pcm_s16le"]),
+  bitRateKbps: z.number().int().min(16).max(1_536).optional(),
+  sampleRate: z.number().int().min(8_000).max(384_000).optional(),
+  startSeconds: z.number().min(0).max(86_400).optional(),
+  endSeconds: z.number().positive().max(86_400).optional(),
+  channelMode: z.enum(["keep", "mono", "stereo", "extract"]).default("keep"),
+  selectedChannels: z.array(z.number().int().min(0).max(127)).max(128).optional()
+});
 
 type DbRow = Record<string, unknown>;
 type SocketClient = { socket: WebSocket; userUuid: string };
@@ -88,16 +127,33 @@ function defaultModuleState(type: z.infer<typeof moduleTypeSchema>) {
         { id: randomUUID(), label: "项目" },
         { id: randomUUID(), label: "状态" }
       ],
-      rows: [] as Array<{ id: string; cells: Record<string, string> }>
+      rows: [] as Array<{ id: string; cells: Record<string, string> }>,
+      merges: [],
+      formats: {},
+      comments: {}
     };
   }
-  return { items: [] as Array<{ id: string; text: string; checked?: boolean }> };
+  return { items: [] as Array<{ id: string; text: string; checked?: boolean }>, comments: {} };
 }
 
 type TableState = {
   columns?: Array<{ id: string; label: string }>;
   rows?: Array<{ id: string; cells: Record<string, string> }>;
   items?: Array<{ id: string; text: string; checked?: boolean }>;
+  merges?: Array<{
+    id: string;
+    rowIds: string[];
+    columnIds: string[];
+    align: "left" | "center" | "right";
+  }>;
+  formats?: Record<string, { align?: "left" | "center" | "right"; bold?: boolean }>;
+  comments?: Record<string, Array<{
+    id: string;
+    text: string;
+    actorUuid: string;
+    actorDisplayName: string;
+    createdAt: string;
+  }>>;
 };
 
 function applyModuleAction(
@@ -105,7 +161,8 @@ function applyModuleAction(
   currentState: unknown,
   currentTitle: string,
   currentPinned: boolean,
-  action: ModuleAction
+  action: ModuleAction,
+  actor: { uuid: string; displayName: string; createdAt: string }
 ) {
   const state = structuredClone(currentState) as TableState;
   let title = currentTitle;
@@ -122,9 +179,42 @@ function applyModuleAction(
     before = pinned;
     pinned = action.pinned;
     after = pinned;
+  } else if (action.action === "add_comment") {
+    const comments = state.comments ?? {};
+    if (moduleType === "table") {
+      const match = /^cell:([0-9a-f-]+):([0-9a-f-]+)$/i.exec(action.target);
+      const rowExists = state.rows?.some((row) => row.id === match?.[1]);
+      const columnExists = state.columns?.some((column) => column.id === match?.[2]);
+      if (!match || !rowExists || !columnExists) throw new AppError(404, "CELL_NOT_FOUND", "单元格不存在");
+    } else {
+      const match = /^item:([0-9a-f-]+)$/i.exec(action.target);
+      if (!match || !state.items?.some((item) => item.id === match[1])) {
+        throw new AppError(404, "ITEM_NOT_FOUND", "项目不存在");
+      }
+    }
+    const entries = comments[action.target] ?? [];
+    if (entries.some((comment) => comment.id === action.commentId)) {
+      throw new AppError(409, "COMMENT_EXISTS", "注释已存在");
+    }
+    if (entries.length >= 500) throw new AppError(409, "COMMENT_LIMIT", "单个单元最多 500 条注释");
+    const comment = {
+      id: action.commentId,
+      text: action.text,
+      actorUuid: actor.uuid,
+      actorDisplayName: actor.displayName,
+      createdAt: actor.createdAt
+    };
+    before = [...entries];
+    entries.push(comment);
+    comments[action.target] = entries;
+    state.comments = comments;
+    target = action.target;
+    after = [...entries];
   } else if (moduleType === "table") {
     const columns = state.columns ?? [];
     const rows = state.rows ?? [];
+    const merges = state.merges ?? [];
+    const formats = state.formats ?? {};
     if (action.action === "add_column") {
       if (columns.some((column) => column.id === action.columnId)) throw new AppError(409, "COLUMN_EXISTS", "列已存在");
       if (columns.length >= 100) throw new AppError(409, "COLUMN_LIMIT", "表格最多 100 列");
@@ -146,6 +236,9 @@ function applyModuleAction(
       before = columns[index];
       columns.splice(index, 1);
       for (const row of rows) delete row.cells[action.columnId];
+      state.merges = merges.filter((merge) => !merge.columnIds.includes(action.columnId));
+      for (const key of Object.keys(formats)) if (key.endsWith(`:${action.columnId}`)) delete formats[key];
+      for (const key of Object.keys(state.comments ?? {})) if (key.endsWith(`:${action.columnId}`)) delete state.comments?.[key];
     } else if (action.action === "add_row") {
       if (rows.some((row) => row.id === action.rowId)) throw new AppError(409, "ROW_EXISTS", "行已存在");
       if (rows.length >= 10_000) throw new AppError(409, "ROW_LIMIT", "表格最多 10000 行");
@@ -159,6 +252,9 @@ function applyModuleAction(
       target = `row:${action.rowId}`;
       before = rows[index];
       rows.splice(index, 1);
+      state.merges = merges.filter((merge) => !merge.rowIds.includes(action.rowId));
+      for (const key of Object.keys(formats)) if (key.startsWith(`cell:${action.rowId}:`)) delete formats[key];
+      for (const key of Object.keys(state.comments ?? {})) if (key.startsWith(`cell:${action.rowId}:`)) delete state.comments?.[key];
     } else if (action.action === "set_cell") {
       if (!columns.some((column) => column.id === action.columnId)) throw new AppError(404, "COLUMN_NOT_FOUND", "列不存在");
       const row = rows.find((item) => item.id === action.rowId);
@@ -167,11 +263,78 @@ function applyModuleAction(
       before = row.cells[action.columnId] ?? "";
       row.cells[action.columnId] = action.value;
       after = action.value;
+    } else if (action.action === "merge_cells") {
+      if (action.rowIds.length * action.columnIds.length < 2) {
+        throw new AppError(400, "MERGE_TOO_SMALL", "至少选择两个单元格");
+      }
+      const rowIndexes = action.rowIds.map((id) => rows.findIndex((row) => row.id === id));
+      const columnIndexes = action.columnIds.map((id) => columns.findIndex((column) => column.id === id));
+      if (rowIndexes.some((index) => index < 0) || columnIndexes.some((index) => index < 0)) {
+        throw new AppError(404, "CELL_NOT_FOUND", "选区包含不存在的单元格");
+      }
+      const sortedRows = [...new Set(rowIndexes)].sort((left, right) => left - right);
+      const sortedColumns = [...new Set(columnIndexes)].sort((left, right) => left - right);
+      const contiguousRows = sortedRows.every((value, index) => index === 0 || value === sortedRows[index - 1]! + 1);
+      const contiguousColumns = sortedColumns.every((value, index) => index === 0 || value === sortedColumns[index - 1]! + 1);
+      if (!contiguousRows || !contiguousColumns) throw new AppError(400, "MERGE_NOT_RECTANGLE", "合并区域必须是连续矩形");
+      const rowIds = sortedRows.map((index) => rows[index]!.id);
+      const columnIds = sortedColumns.map((index) => columns[index]!.id);
+      if (merges.some((merge) => merge.rowIds.some((id) => rowIds.includes(id)) && merge.columnIds.some((id) => columnIds.includes(id)))) {
+        throw new AppError(409, "MERGE_OVERLAP", "选区与已有合并单元格重叠");
+      }
+      const cellValues = rowIds.flatMap((rowId) => columnIds.map((columnId) => ({
+        target: `cell:${rowId}:${columnId}`,
+        value: rows.find((row) => row.id === rowId)?.cells[columnId] ?? ""
+      })));
+      const anchor = rows.find((row) => row.id === rowIds[0])!;
+      for (const rowId of rowIds) {
+        const row = rows.find((candidate) => candidate.id === rowId)!;
+        for (const columnId of columnIds) {
+          if (rowId !== rowIds[0] || columnId !== columnIds[0]) row.cells[columnId] = "";
+        }
+      }
+      anchor.cells[columnIds[0]!] = cellValues[0]?.value ?? "";
+      const merge = { id: action.mergeId, rowIds, columnIds, align: action.align };
+      merges.push(merge);
+      target = `cell:${rowIds[0]}:${columnIds[0]}`;
+      before = cellValues;
+      after = merge;
+    } else if (action.action === "unmerge_cells") {
+      const index = merges.findIndex((merge) => merge.id === action.mergeId);
+      if (index < 0) throw new AppError(404, "MERGE_NOT_FOUND", "合并区域不存在");
+      before = merges[index];
+      target = `cell:${merges[index]!.rowIds[0]}:${merges[index]!.columnIds[0]}`;
+      merges.splice(index, 1);
+      after = null;
+    } else if (action.action === "format_cells") {
+      if (action.align === undefined && action.bold === undefined) {
+        throw new AppError(400, "EMPTY_MODULE_CHANGE", "至少提供一个格式修改");
+      }
+      const targets: string[] = [];
+      for (const rowId of action.rowIds) {
+        if (!rows.some((row) => row.id === rowId)) throw new AppError(404, "ROW_NOT_FOUND", "行不存在");
+        for (const columnId of action.columnIds) {
+          if (!columns.some((column) => column.id === columnId)) throw new AppError(404, "COLUMN_NOT_FOUND", "列不存在");
+          targets.push(`cell:${rowId}:${columnId}`);
+        }
+      }
+      before = targets.map((item) => ({ target: item, format: formats[item] ?? {} }));
+      for (const item of targets) {
+        formats[item] = {
+          ...formats[item],
+          ...(action.align !== undefined ? { align: action.align } : {}),
+          ...(action.bold !== undefined ? { bold: action.bold } : {})
+        };
+      }
+      target = targets.length === 1 ? targets[0]! : `range:${targets[0]}:${targets[targets.length - 1]}`;
+      after = targets.map((item) => ({ target: item, format: formats[item] }));
     } else {
       throw new AppError(400, "INVALID_MODULE_ACTION", "此操作不适用于表格");
     }
     state.columns = columns;
     state.rows = rows;
+    state.merges = state.merges ?? merges;
+    state.formats = formats;
   } else {
     const items = state.items ?? [];
     if (action.action === "add_item") {
@@ -201,6 +364,7 @@ function applyModuleAction(
       target = `item:${action.itemId}`;
       before = items[index];
       items.splice(index, 1);
+      delete state.comments?.[target];
     } else {
       throw new AppError(400, "INVALID_MODULE_ACTION", "此操作不适用于清单");
     }
@@ -316,6 +480,26 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
       SELECT 1 FROM conversation_members WHERE conversation_uuid = ? AND user_uuid = ?
     `).get(conversationUuid, userUuid);
     if (!membership) throw new AppError(404, "CONVERSATION_NOT_FOUND", "会话不存在");
+  };
+
+  const accessibleAttachment = (attachmentHash: string, userUuid: string) => {
+    const attachment = manager.db.prepare(`
+      SELECT a.* FROM attachments a
+      WHERE a.hash = ? AND (
+        EXISTS (
+          SELECT 1 FROM attachment_uploaders au
+          WHERE au.hash = a.hash AND au.user_uuid = ?
+        )
+        OR EXISTS (
+          SELECT 1 FROM messages m
+          JOIN conversation_members cm ON cm.conversation_uuid = m.conversation_uuid
+          WHERE m.attachment_hash = a.hash AND cm.user_uuid = ?
+        )
+      )
+    `).get(attachmentHash, userUuid, userUuid) as DbRow | undefined;
+    const filename = path.join(manager.blobsDir, attachmentHash);
+    if (!attachment || !fs.existsSync(filename)) throw new AppError(404, "FILE_NOT_FOUND", "文件不存在");
+    return { attachment, filename };
   };
 
   const requireGroupOwner = (conversationUuid: string, userUuid: string) => {
@@ -1166,15 +1350,16 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
     if (!verifyModuleChain(moduleId, String(row.head_hash))) {
       throw new AppError(409, "AUDIT_CHAIN_INVALID", "审计链校验失败，模块已锁定为只读");
     }
+    const createdAt = now();
     const changed = applyModuleAction(
       moduleTypeSchema.parse(row.module_type),
       JSON.parse(String(row.state_json)),
       String(row.title),
       Boolean(row.pinned),
-      body.change
+      body.change,
+      { uuid: auth.user.uuid, displayName: auth.user.displayName, createdAt }
     );
     const revision = Number(row.revision) + 1;
-    const createdAt = now();
     const prevHash = String(row.head_hash);
     const entryHash = auditHash({
       moduleUuid: moduleId,
@@ -1361,31 +1546,117 @@ export async function buildApp(overrides: Partial<ServerConfig> = {}): Promise<F
     }
   });
 
+  app.post("/api/audio/probe", async (request) => {
+    const auth = authenticate(request);
+    const { attachmentHash } = z.object({
+      attachmentHash: z.string().regex(/^[a-f0-9]{64}$/)
+    }).parse(request.body);
+    const source = accessibleAttachment(attachmentHash, auth.user.uuid);
+    try {
+      const probe = await probeAudio(config.ffprobePath, source.filename);
+      probe.filename = String(source.attachment.filename);
+      return { data: { probe } };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "无法读取音频信息";
+      if (/ENOENT|not found|spawn/i.test(message)) {
+        throw new AppError(503, "FFPROBE_UNAVAILABLE", "服务端未安装或未配置 ffprobe");
+      }
+      throw new AppError(400, "AUDIO_PROBE_FAILED", message);
+    }
+  });
+
+  app.post("/api/audio/convert", async (request, reply) => {
+    const auth = authenticate(request);
+    const body = audioConvertSchema.parse(request.body) as AudioConvertOptions & { attachmentHash: string };
+    const source = accessibleAttachment(body.attachmentHash, auth.user.uuid);
+    try {
+      const probe = await probeAudio(config.ffprobePath, source.filename);
+      probe.filename = String(source.attachment.filename);
+      const extension = path.extname(String(source.attachment.filename)).slice(1).toLowerCase();
+      const exactReuse = extension === body.container && body.channelMode === "keep" &&
+        body.sampleRate === undefined && body.startSeconds === undefined && body.endSeconds === undefined &&
+        (body.codec === "copy" || body.codec === probe.streams[0]?.codec);
+      if (exactReuse) {
+        return reply.send({
+          data: {
+            outputs: [{
+              attachment: {
+                hash: source.attachment.hash,
+                filename: source.attachment.filename,
+                mimeType: source.attachment.mime_type,
+                size: source.attachment.size,
+                url: `/api/files/${source.attachment.hash}`
+              },
+              probe,
+              copiedCodec: true,
+              reusedSource: true
+            }]
+          }
+        });
+      }
+
+      const converted = await convertAudio(
+        config.ffmpegPath,
+        source.filename,
+        config.dataDir,
+        body.attachmentHash,
+        probe,
+        body
+      );
+      const originalBase = path.basename(String(source.attachment.filename), path.extname(String(source.attachment.filename)))
+        .replace(/[^\p{L}\p{N}_.-]+/gu, "-").slice(0, 80) || "audio";
+      const createdAt = now();
+      const outputs = [];
+      for (const output of converted) {
+        const outputName = `${originalBase}-${output.suffix}.${body.container}`;
+        const outputProbe = await probeAudio(config.ffprobePath, output.temporary);
+        outputProbe.filename = outputName;
+        const stored = persistAudioOutput(output.temporary, manager.blobsDir);
+        manager.db.transaction(() => {
+          manager.db.prepare(`
+            INSERT OR IGNORE INTO attachments(hash, filename, mime_type, size, created_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `).run(stored.sha256, outputName, output.mimeType, stored.size, auth.user.uuid, createdAt);
+          manager.db.prepare(`
+            INSERT OR IGNORE INTO attachment_uploaders(hash, user_uuid, created_at) VALUES (?, ?, ?)
+          `).run(stored.sha256, auth.user.uuid, createdAt);
+        })();
+        outputs.push({
+          attachment: {
+            hash: stored.sha256,
+            filename: outputName,
+            mimeType: output.mimeType,
+            size: stored.size,
+            url: `/api/files/${stored.sha256}`
+          },
+          probe: outputProbe,
+          copiedCodec: output.copiedCodec,
+          reusedSource: false
+        });
+      }
+      return reply.code(201).send({ data: { outputs } });
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      const message = error instanceof Error ? error.message : "音频处理失败";
+      if (/ENOENT|not found|spawn/i.test(message)) {
+        throw new AppError(503, "FFMPEG_UNAVAILABLE", "服务端未安装或未配置 ffmpeg/ffprobe");
+      }
+      throw new AppError(400, "AUDIO_PROCESSING_FAILED", message);
+    }
+  });
+
   app.get("/api/files/:hash", async (request, reply) => {
     const auth = authenticate(request);
     const { hash: attachmentHash } = z.object({ hash: z.string().regex(/^[a-f0-9]{64}$/) }).parse(request.params);
-    const attachment = manager.db.prepare(`
-      SELECT a.* FROM attachments a
-      WHERE a.hash = ? AND (
-        EXISTS (
-          SELECT 1 FROM attachment_uploaders au
-          WHERE au.hash = a.hash AND au.user_uuid = ?
-        )
-        OR EXISTS (
-          SELECT 1 FROM messages m
-          JOIN conversation_members cm ON cm.conversation_uuid = m.conversation_uuid
-          WHERE m.attachment_hash = a.hash AND cm.user_uuid = ?
-        )
-      )
-    `).get(attachmentHash, auth.user.uuid, auth.user.uuid) as DbRow | undefined;
-    const filename = path.join(manager.blobsDir, attachmentHash);
-    if (!attachment || !fs.existsSync(filename)) throw new AppError(404, "FILE_NOT_FOUND", "文件不存在");
+    const { attachment, filename } = accessibleAttachment(attachmentHash, auth.user.uuid);
     const safeName = String(attachment.filename).replace(/["\r\n]/g, "_");
     reply.header("Content-Type", String(attachment.mime_type));
     reply.header("Content-Length", String(attachment.size));
     reply.header("X-Content-Type-Options", "nosniff");
     reply.header("Content-Security-Policy", "default-src 'none'; sandbox");
-    reply.header("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(safeName)}`);
+    const inlinePreview = /^(audio\/|application\/pdf$)/i.test(String(attachment.mime_type)) ||
+      /\.(?:pdf|mp3|m4a|wav|wave|alac|flac|ogg|oga|opus|aac)$/i.test(safeName);
+    reply.header("Content-Disposition", `${inlinePreview ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(safeName)}`);
     return reply.send(fs.createReadStream(filename));
   });
 

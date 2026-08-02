@@ -181,8 +181,8 @@ export function SettingsPage({
                 onChange={(value) => updatePreferences({ theme: value as ThemePreference })}
                 options={[
                   { value: "system", label: t("settings.system"), icon: <Monitor size={14} /> },
-                  { value: "light", label: t("settings.light"), icon: <Sun size={14} /> },
-                  { value: "dark", label: t("settings.dark"), icon: <Moon size={14} /> },
+                  { value: "latte", label: "Latte", icon: <Sun size={14} /> },
+                  { value: "frappe", label: "Frappé", icon: <Moon size={14} /> },
                 ]}
               />
             </SettingRow>

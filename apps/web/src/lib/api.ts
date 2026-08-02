@@ -1,6 +1,8 @@
 import type {
   AdminStats,
   ApiList,
+  AudioProbeInfo,
+  AudioToolOutput,
   Attachment,
   AuthPayload,
   ContactRequest,
@@ -313,6 +315,37 @@ export const api = {
       });
       onProgress?.(100);
       return normalizeAttachment(result.attachment);
+    },
+  },
+  audio: {
+    probe: async (attachmentHash: string) => {
+      const value = await request<{ probe: AudioProbeInfo }>("/audio/probe", {
+        method: "POST",
+        body: JSON.stringify({ attachmentHash }),
+      });
+      return value.probe;
+    },
+    convert: async (input: {
+      attachmentHash: string;
+      container: "mp3" | "m4a" | "wav" | "flac" | "ogg" | "opus" | "mka";
+      codec: "copy" | "mp3" | "aac" | "flac" | "alac" | "opus" | "vorbis" | "pcm_s16le";
+      bitRateKbps?: number;
+      sampleRate?: number;
+      startSeconds?: number;
+      endSeconds?: number;
+      channelMode: "keep" | "mono" | "stereo" | "extract";
+      selectedChannels?: number[];
+    }) => {
+      const value = await request<{ outputs: Array<{
+        attachment: unknown;
+        probe: AudioProbeInfo;
+        copiedCodec: boolean;
+        reusedSource: boolean;
+      }> }>("/audio/convert", { method: "POST", body: JSON.stringify(input) });
+      return value.outputs.map((output): AudioToolOutput => ({
+        ...output,
+        attachment: normalizeAttachment(output.attachment),
+      }));
     },
   },
   contacts: {
